@@ -15,6 +15,7 @@ protected:
   BipedalController controller_;
   double positions_[6]{}, velocities_[6]{}, efforts_[6]{}, commands_[6]{};
   double orientation_[4]{0., 0., 0., 1.}, gyro_[3]{}, acceleration_[3]{0., 0., 9.81};
+  double gimbal_yaw_{0.}, gimbal_zero_{0.};
   tf2_ros::Buffer transforms_;
   std::vector<hardware_interface::JointHandle> handles_;
   control_toolbox::Pid roll_{1500., 0., 35., 30., -30.};
@@ -39,6 +40,8 @@ protected:
     controller_.right_wheel_joint_handle_ = handles_[5];
     controller_.imu_handle_ = hardware_interface::ImuSensorHandle(
         "test_imu", "test_imu_frame", orientation_, nullptr, gyro_, nullptr, acceleration_, nullptr);
+    controller_.gimbal_yaw_joint_handle_ = hardware_interface::JointStateHandle(
+        "yaw_joint", &gimbal_yaw_, &gimbal_zero_, &gimbal_zero_);
     controller_.robot_state_handle_ = rm_control::RobotStateHandle("test_state", &transforms_);
     positions_[0] = positions_[2] = 2.7 - M_PI;
     positions_[1] = positions_[3] = M_PI - 2.7;
@@ -105,7 +108,24 @@ protected:
     controller_.updateChassisState();
   }
   void baseMode(int mode) { controller_.state_ = mode; }
+  double rawEntryYawStep(double previous, double requested)
+  {
+    ramp_w_->clear(previous);
+    ramp_w_->setAcc(15.);
+    controller_.vel_cmd_.z = requested;
+    controller_.state_changed_ = true;
+    geometry_msgs::TransformStamped transform;
+    transform.header.frame_id = "base_link";
+    transform.child_frame_id = "raw_test_command";
+    transform.transform.rotation.w = 1.;
+    EXPECT_TRUE(transforms_.setTransform(transform, "test", true));
+    controller_.command_source_frame_ = "raw_test_command";
+    controller_.raw();
+    ramp_w_->input(controller_.vel_cmd_.z);
+    return ramp_w_->output();
+  }
   void velocityCommand(double velocity) { controller_.vel_cmd_.x = velocity; }
+  void yawCommand(double velocity) { controller_.vel_cmd_.z = velocity; }
   void integrate() { controller_.integrateVelocity(); }
   void ground() { controller_.updateGroundVelocity(); }
   geometry_msgs::Twist odometry() { return controller_.odometry(); }
@@ -168,6 +188,19 @@ protected:
     controller_.last_status_time_ = 20.001;
     controller_.moveJoint(ros::Time(20.001), ros::Duration(.001));
   }
+  void stopStartYawRamp(double previous)
+  {
+    ramp_w_->clear(previous);
+    controller_.stopping(ros::Time(10.));
+    EXPECT_DOUBLE_EQ(ramp_w_->output(), previous);
+    // Call the real starting() without prepareCycle(): rebuilding the fixture
+    // ramps here would hide stale state from the previous run.
+    controller_.starting(ros::Time(20.));
+    EXPECT_DOUBLE_EQ(ramp_w_->output(), 0.);
+    EXPECT_DOUBLE_EQ(controller_.vel_cmd_.z, 0.);
+    EXPECT_EQ(controller_.state_, rm_msgs::ChassisCmd::FALLEN);
+    for (double command : commands_) EXPECT_DOUBLE_EQ(command, 0.);
+  }
   double rollDerivative()
   {
     double p, i, d;
@@ -210,6 +243,138 @@ protected:
     ASSERT_TRUE(got_lqr);
   }
 };
+
+TEST_F(BipedalObservationTest, SpringCompensationMatchesReferenceCurveInBothPaths)
+{
+  // Reference values retain the float constants used by the original controller fit.
+  const double cases[][2] = {{.06, -7.083710578124993}, {.15, 67.86121426391603},
+                            {.20, 93.86939477539065}, {.21, 97.91999804370116},
+                            {.348, 123.1070205465}, {.40, 121.87998852539064}};
+  for (const auto &sample : cases)
+  {
+    SCOPED_TRACE(sample[0]);
+    EXPECT_NEAR(controller_.f_spring_force(sample[0]), sample[1], 1e-9);
+    EXPECT_NEAR(ground_core::springForce(sample[0]), sample[1], 1e-9);
+  }
+}
+
+TEST_F(BipedalObservationTest, NormalSubtractsEachSpringBeforeVmcMapping)
+{
+  // Isolate spring compensation while exercising the production Normal command path.
+  leg_l_.initPid(0., 0., 0., 0., 0.);
+  leg_r_.initPid(0., 0., 0., 0., 0.);
+  roll_.initPid(0., 0., 0., 0., 0.);
+  controller_.getModelParams()->f_gravity = 0.;
+  positions_[2] = 2.55 - M_PI;
+  positions_[3] = M_PI - 2.55;
+  observe(10.);
+  execute();
+  ASSERT_TRUE(feedback().active);
+  ASSERT_GT(std::abs(state().length[LEFT] - state().length[RIGHT]), .01);
+  for (const auto side : {LEFT, RIGHT})
+  {
+    auto &vmc = *controller_.getLegState(side).vmc;
+    const double spring = controller_.f_spring_force(vmc.getPos().L0);
+    ASSERT_GT(spring, 1.);
+    EXPECT_NEAR(feedback().axial_force[side], -spring, 1e-9);
+    double expected[2];
+    vmc.leg_conv(-spring, feedback().output[2 + side], expected);
+    EXPECT_NEAR(commands_[2 * side], expected[0], 1e-9);
+    EXPECT_NEAR(commands_[2 * side + 1], expected[1], 1e-9);
+  }
+}
+
+TEST_F(BipedalObservationTest, NormalSwingDampingDissipatesJointPowerWithoutChangingAxialOrWheelOutputs)
+{
+  config().coeffs.setZero();
+  leg_l_.initPid(0., 0., 0., 0., 0.);
+  leg_r_.initPid(0., 0., 0., 0., 0.);
+  roll_.initPid(0., 0., 0., 0., 0.);
+  state().angular_vel.y = .7;
+  velocities_[0] = .3;
+  velocities_[1] = -.1;
+  velocities_[2] = -.2;
+  velocities_[3] = .4;
+  observe(10.);
+  execute();
+  const Joint6 original = Eigen::Map<const Joint6>(commands_);
+  const Eigen::Vector2d axial = feedback().axial_force;
+  config().swing_damping = 2.5;
+  execute();
+  double joint_power = 0., local_rate_squared = 0.;
+  for (int i = 0; i < 4; ++i)
+    joint_power += (commands_[i] - original[i]) * velocities_[i];
+  for (int side = 0; side < 2; ++side)
+  {
+    const double rate = state().x[DTHETA_L + 2 * side] - state().x[BODY_RATE];
+    local_rate_squared += rate * rate;
+    EXPECT_DOUBLE_EQ(feedback().axial_force[side], axial[side]);
+    EXPECT_DOUBLE_EQ(commands_[4 + side], original[4 + side]);
+  }
+  EXPECT_LT(joint_power, 0.);
+  EXPECT_NEAR(joint_power, -2.5 * local_rate_squared, 1e-10);
+}
+
+TEST_F(BipedalObservationTest, NormalSwingDampingDoesNotBrakeRigidBodyPitchWithFixedJoints)
+{
+  config().coeffs.setZero();
+  config().swing_damping = 2.5;
+  state().angular_vel.y = .7;
+  observe(10.);
+  execute();
+  ASSERT_TRUE(feedback().active);
+  EXPECT_NEAR(state().x[BODY_RATE], .7, 1e-12);
+  EXPECT_NEAR(feedback().output[2], 0., 1e-12);
+  EXPECT_NEAR(feedback().output[3], 0., 1e-12);
+}
+
+TEST_F(BipedalObservationTest, RawHarmonicUsesRelativeGimbalPhaseAndCommonInputPorts)
+{
+  config().coeffs.setZero();
+  config().raw_spin_harmonics << .075365, -.033754, -.114516, -.015917;
+  baseMode(rm_msgs::ChassisCmd::RAW);
+  yawCommand(10.);
+  observe(10.);
+  execute();
+  feedback().raw_spin_blend = 1.;
+  state().gimbal_yaw = M_PI / 2.;
+  execute();
+  EXPECT_NEAR(feedback().output[0], -.033754, 1e-12);
+  EXPECT_NEAR(feedback().output[1], -.033754, 1e-12);
+  EXPECT_NEAR(feedback().output[2], -.015917, 1e-12);
+  EXPECT_NEAR(feedback().output[3], -.015917, 1e-12);
+  const Input4 input = feedback().output;
+  state().yaw = 1.2; // A changed world heading must not change a fixed relative load phase.
+  execute();
+  EXPECT_TRUE(feedback().output.isApprox(input, 1e-12));
+  state().gimbal_yaw += M_PI;
+  execute();
+  EXPECT_TRUE(feedback().output.isApprox(-input, 1e-12));
+}
+
+TEST_F(BipedalObservationTest, RawHarmonicBlendsOutAndDoesNotActAtOrdinaryStandstill)
+{
+  config().coeffs.setZero();
+  config().raw_spin_harmonics << .1, 0., -.2, 0.;
+  observe(10.);
+  execute();
+  EXPECT_TRUE(feedback().output.isZero(1e-12));
+  baseMode(rm_msgs::ChassisCmd::RAW);
+  yawCommand(10.);
+  execute();
+  EXPECT_GT(feedback().output[0], 0.);
+  EXPECT_LT(feedback().output[0], .001);
+  feedback().raw_spin_blend = 1.;
+  baseMode(rm_msgs::ChassisCmd::FOLLOW);
+  execute();
+  EXPECT_GT(feedback().output[0], .099);
+  for (int i = 0; i < 2000; ++i)
+    execute();
+  EXPECT_LT(std::abs(feedback().output[0]), 5e-6);
+  reenter();
+  execute();
+  EXPECT_TRUE(feedback().output.isZero(1e-12));
+}
 
 TEST_F(BipedalObservationTest, StatusReconstructsFullStateReferenceAndErrorWithPitchSigns)
 {
@@ -348,6 +513,111 @@ TEST_F(BipedalObservationTest, NormalRetainsObservationAndTracksWorldBaseReferen
   EXPECT_NEAR(state().x[S], 1.00064, 1e-12);
   EXPECT_NEAR(feedback().base_position_reference.x(), captured.x() + .0002, 1e-12);
   EXPECT_DOUBLE_EQ(feedback().base_velocity_reference.norm(), 0.);
+}
+
+TEST_F(BipedalObservationTest, StopPredictionUsesBaseVelocityOnceAndAcceptsNewCommandsImmediately)
+{
+  observe(10.);
+  config().stop_prediction_time = 7.5;
+  config().stop_prediction_delay = 2.;
+  state().dt = .5;
+  state().x_vel = -.005;
+  state().x[V] = .2; // Wheel and base speed intentionally disagree.
+  state().x[S] = 4.;
+  GroundCommand command;
+  command.forward_velocity = .2;
+  command.leg_length = state().length.mean();
+  NormalFeedback task;
+  LengthReference length;
+  auto update = [&] { ground_core::updateTaskReference(config(), state(), task, length, command); };
+  update();
+  const Eigen::Vector2d original = task.base_position_reference;
+  command.forward_velocity = 0.;
+  for (int i = 0; i < 3; ++i)
+    update();
+  EXPECT_TRUE(task.base_position_reference.isApprox(original, 1e-12));
+  update();
+  EXPECT_NEAR(task.base_position_reference.x(), original.x() + .0375, 1e-12);
+  EXPECT_DOUBLE_EQ(state().x[S], 4.);
+  EXPECT_TRUE(task.base_velocity_reference.isZero());
+  EXPECT_FALSE(task.stop_pending);
+  const Eigen::Vector2d corrected = task.base_position_reference;
+  update();
+  EXPECT_TRUE(task.base_position_reference.isApprox(corrected, 1e-12));
+  command.forward_velocity = -.2;
+  update();
+  EXPECT_NEAR(task.base_position_reference.x(), corrected.x() - .1, 1e-12);
+  EXPECT_TRUE(task.stop_pending);
+  command.raw = true;
+  command.forward_velocity = 0.;
+  update();
+  command.raw = false;
+  for (int i = 0; i < 6; ++i)
+    update();
+  EXPECT_FALSE(task.stop_pending); // RAW exit without a new translation does not capture a stop.
+  task.stop_pending = true;
+  command.follow = false;
+  update();
+  EXPECT_FALSE(task.stop_pending);
+  task.stop_pending = true;
+  task.reference_valid = false;
+  command.follow = true;
+  update();
+  EXPECT_FALSE(task.stop_pending); // Normal reentry clears the previous stop.
+}
+
+TEST_F(BipedalObservationTest, StopPredictionCancelsSingleSlowModeWithoutDiscardingStaticBias)
+{
+  observe(10.);
+  config().stop_prediction_time = 7.5;
+  config().stop_prediction_delay = 2.;
+  state().yaw = .7;
+  state().x[YAW] = .7;
+  state().dt = 2.;
+  GroundCommand command;
+  command.leg_length = state().length.mean();
+  NormalFeedback task;
+  LengthReference length;
+  ground_core::updateTaskReference(config(), state(), task, length, command);
+  const Eigen::Vector2d forward(std::cos(state().yaw), std::sin(state().yaw));
+  const double error = -.10, equilibrium_error = -.14;
+  task.base_position_reference = state().base_position_world - forward * error;
+  task.stop_pending = true;
+  state().x_vel = -(error - equilibrium_error) / config().stop_prediction_time;
+  const double integral = state().x[S];
+  ground_core::updateTaskReference(config(), state(), task, length, command);
+  const double corrected_error = forward.dot(state().base_position_world - task.base_position_reference);
+  EXPECT_NEAR(corrected_error, equilibrium_error, 1e-12);
+  EXPECT_NEAR(-(corrected_error - equilibrium_error) / config().stop_prediction_time, 0., 1e-12);
+  EXPECT_DOUBLE_EQ(state().x[S], integral);
+  EXPECT_FALSE(task.base_position_reference.isApprox(state().base_position_world));
+}
+
+TEST_F(BipedalObservationTest, RawPositionWeightKeepsGeometryAndRestoresFollowPositionTask)
+{
+  observe(10.);
+  config().raw_position_scale = .25;
+  config().raw_position_tau = .2;
+  GroundCommand command;
+  command.leg_length = state().length.mean();
+  NormalFeedback task;
+  LengthReference length;
+  ground_core::updateTaskReference(config(), state(), task, length, command);
+  const Eigen::Vector2d target = task.base_position_reference;
+  state().base_position_world.x() += 1.25;
+  state().x[S] = 9.;
+  ground_core::updateTaskReference(config(), state(), task, length, command);
+  const double full_error = state().x[S] - task.reference[S];
+  command.raw = true;
+  for (int i = 0; i < 4000; ++i)
+    ground_core::updateTaskReference(config(), state(), task, length, command);
+  EXPECT_NEAR(state().x[S] - task.reference[S], full_error - .75 * 1.25, 1e-8);
+  EXPECT_DOUBLE_EQ(state().x[S], 9.);
+  EXPECT_TRUE(task.base_position_reference.isApprox(target, 1e-12));
+  command.raw = false;
+  for (int i = 0; i < 4000; ++i)
+    ground_core::updateTaskReference(config(), state(), task, length, command);
+  EXPECT_NEAR(state().x[S] - task.reference[S], full_error, 1e-8);
 }
 
 TEST_F(BipedalObservationTest, PositionIntegralContinuesDuringMotionAndRaw)
@@ -843,6 +1113,18 @@ TEST_F(BipedalObservationTest, StopStartPreservesObservationPositionAndHeading)
   EXPECT_NEAR(state().x[YAW], 2 * M_PI + .3, 1e-12);
   EXPECT_NEAR(roll_.getCurrentCmd(), -102.578272755, 1e-9);
   EXPECT_DOUBLE_EQ(rollDerivative(), 0.);
+}
+
+TEST_F(BipedalObservationTest, StopStartClearsPreviousEffectiveYawRamp)
+{
+  stopStartYawRamp(10.);
+}
+
+TEST_F(BipedalObservationTest, RawEntryRampsFromPreviousEffectiveYawRate)
+{
+  EXPECT_NEAR(rawEntryYawStep(0., 10.), .015, 1e-12);
+  EXPECT_NEAR(rawEntryYawStep(2., 10.), 2.015, 1e-12);
+  EXPECT_NEAR(rawEntryYawStep(2., -10.), 1.985, 1e-12);
 }
 
 TEST_F(BipedalObservationTest, EulerRollRateMatchesRotatedBodyGyro)

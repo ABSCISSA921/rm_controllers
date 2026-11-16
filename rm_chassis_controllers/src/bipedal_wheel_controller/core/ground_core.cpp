@@ -159,6 +159,10 @@ void updateTaskReference(const Config& config, ChassisState& chassis, NormalFeed
     feedback.reference.setZero();
     feedback.reference[YAW] = chassis.x[YAW];
     feedback.base_position_reference = chassis.base_position_world;
+    feedback.raw_position_scale = 1.;
+    feedback.raw_spin_blend = 0.;
+    feedback.stop_pending = false;
+    feedback.stop_reference_elapsed = 0.;
     length_reference.reset(chassis.length.mean());
     feedback.reference_valid = true;
   }
@@ -178,6 +182,30 @@ void updateTaskReference(const Config& config, ChassisState& chassis, NormalFeed
   const Eigen::Vector3d reference_forward(std::cos(feedback.reference[YAW]), std::sin(feedback.reference[YAW]), 0.);
   feedback.base_velocity_reference = reference_forward * velocity_reference;
   feedback.base_position_reference += feedback.base_velocity_reference.head<2>() * chassis.dt;
+
+  if (!command.complete_stand || command.raw || !command.follow)
+  {
+    feedback.stop_pending = false;
+    feedback.stop_reference_elapsed = 0.;
+  }
+  else if (velocity_reference != 0.)
+  {
+    feedback.stop_pending = true;
+    feedback.stop_reference_elapsed = 0.;
+  }
+  else if (feedback.stop_pending && config.stop_prediction_time > 0.)
+  {
+    feedback.stop_reference_elapsed += chassis.dt;
+    if (feedback.stop_reference_elapsed >= config.stop_prediction_delay &&
+        std::abs(chassis.x_vel) < config.stop_speed_band &&
+        std::abs(command.yaw_rate) < config.stop_yaw_rate_band &&
+        std::abs(chassis.x[YAW_RATE]) < config.stop_yaw_rate_band)
+    {
+      // Cancel the identified slow settling tail while retaining its static trim bias.
+      feedback.base_position_reference -= forward.head<2>() * (config.stop_prediction_time * chassis.x_vel);
+      feedback.stop_pending = false;
+    }
+  }
 
   const auto rotation = (Eigen::AngleAxisd(chassis.yaw, Eigen::Vector3d::UnitZ()) *
                          Eigen::AngleAxisd(chassis.pitch, Eigen::Vector3d::UnitY()) *
@@ -207,7 +235,10 @@ void updateTaskReference(const Config& config, ChassisState& chassis, NormalFeed
     feedback.base_height_rate_reference +=
         .5 * (length_reference.velocity * std::cos(angle) - length_reference.position * std::sin(angle) * rate);
   }
-  const double base_position_error =
+  const double position_scale_target = command.raw ? config.raw_position_scale : 1.;
+  feedback.raw_position_scale += -std::expm1(-chassis.dt / config.raw_position_tau) *
+                                 (position_scale_target - feedback.raw_position_scale);
+  const double base_position_error = feedback.raw_position_scale *
       forward.head<2>().dot(chassis.base_position_world - feedback.base_position_reference);
   // Lift the world-base task into the retained wheel-coordinate model.  The
   // observed wheel integral stays continuous, including while spinning in RAW.
@@ -234,6 +265,18 @@ Joint6 computeGroundTorques(const Config& config, const ModelParams& model, doub
 {
   const double circle = chassis.x_vel * chassis.x[YAW_RATE];
   computeFeedback(config, chassis, feedback, length_reference, command);
+  for (int side = 0; side < 2; ++side)
+    feedback.output[2 + side] -= config.swing_damping * (chassis.x[DTHETA_L + 2 * side] - chassis.x[BODY_RATE]);
+  const double spin_target = command.raw ? std::max(0., std::min(1., command.yaw_rate / config.raw_spin_nominal_rate)) : 0.;
+  feedback.raw_spin_blend += -std::expm1(-chassis.dt / config.raw_spin_blend_tau) *
+                             (spin_target - feedback.raw_spin_blend);
+  if (feedback.raw_spin_blend != 0.)
+  {
+    const Eigen::Vector2d harmonic(std::cos(chassis.gimbal_yaw), std::sin(chassis.gimbal_yaw));
+    const Eigen::Vector2d common_input = feedback.raw_spin_blend * config.raw_spin_harmonics * harmonic;
+    feedback.output.head<2>().array() += common_input[0];
+    feedback.output.tail<2>().array() += common_input[1];
+  }
   const ros::Duration period(chassis.dt);
   const double roll_force = roll_pid.computeCommand(-chassis.roll, -chassis.roll_rate, period);
   const double height_error = feedback.base_height_reference - chassis.base_height;
@@ -265,10 +308,8 @@ Joint6 computeGroundTorques(const Config& config, const ModelParams& model, doub
 
 double springForce(double length)
 {
-  // Shared spring0 comparison baseline: keep the original fit here for manual restoration.
-  // return ((2094.45f * length - 3091.28f) * length + 1408.375f) * length - 80.91f;
-  (void)length;
-  return 0.;
+  // Same axial spring fit as BipedalController::f_spring_force(), also used by the action modes.
+  return ((2094.45f * length - 3091.28f) * length + 1408.375f) * length - 80.91f;
 }
 }  // namespace ground_core
 
@@ -303,6 +344,7 @@ void GroundControllerCore::enterNormal()
 
 void GroundControllerCore::updateObservation(const GroundSample& sample)
 {
+  state_.gimbal_yaw = sample.gimbal_yaw;
   ground_core::transformImu(sample, parameters_.installation, state_, rotation_world_base_);
   ground_core::updateVirtualLegs(legs_, sample.position, sample.velocity);
   state_.dt = sample.dt;

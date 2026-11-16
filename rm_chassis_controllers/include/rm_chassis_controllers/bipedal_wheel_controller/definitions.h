@@ -59,6 +59,12 @@ struct Config
   Input4 uff{Input4::Zero()};
   double wheel_radius{0.};
   double length_reference_tau{0.};
+  double raw_position_scale{1.}, raw_position_tau{.2};
+  double swing_damping{0.}; // Local VMC swing-port damping, N m s/rad.
+  Eigen::Matrix2d raw_spin_harmonics{Eigen::Matrix2d::Zero()}; // Rows Tw/Tp, columns cos/sin(gimbal yaw), N m/side.
+  double raw_spin_nominal_rate{10.}, raw_spin_blend_tau{.2};
+  double stop_prediction_time{0.}, stop_prediction_delay{2.};
+  double stop_speed_band{.01}, stop_yaw_rate_band{.1};
   PhysicalModel model;
   State10 q{State10::Zero()};
   Input4 r{Input4::Zero()};
@@ -73,6 +79,10 @@ struct NormalFeedback
   Eigen::Vector2d axial_force{Eigen::Vector2d::Zero()}; // F consumed by VMC and the same status.
   bool active{false}; // Selects Normal U4/F for status publication; does not authorize control.
   Eigen::Vector2d base_position_reference{Eigen::Vector2d::Zero()};
+  double raw_position_scale{1.};
+  double raw_spin_blend{0.};
+  bool stop_pending{false};
+  double stop_reference_elapsed{0.};
   Eigen::Vector3d base_velocity_reference{Eigen::Vector3d::Zero()};
   double base_height_reference{0.}, base_height_rate_reference{0.};
 };
@@ -186,6 +196,7 @@ struct ChassisState
   double base_height{0.}, base_height_rate{0.};
   Eigen::Vector2d length{Eigen::Vector2d::Zero()}, dlength{Eigen::Vector2d::Zero()};
   double dt{0.}; // Host-supplied computation step for integration and the velocity estimator.
+  double gimbal_yaw{0.}; // Read-only yaw_joint position relative to base, rad.
 
   // Raw body-frame IMU / wrapped attitude also serve recovery outside the LQR observation range.
   geometry_msgs::Vector3 angular_vel;

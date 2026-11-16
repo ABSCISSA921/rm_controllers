@@ -136,6 +136,8 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   ground_command.yaw_rate = command.z;
   ground_command.leg_length = requested_length;
   ground_command.complete_stand = complete_stand;
+  ground_command.raw = controller->getBaseState() == rm_msgs::ChassisCmd::RAW;
+  ground_command.follow = controller->getBaseState() == rm_msgs::ChassisCmd::FOLLOW;
   const auto commands =
       ground_core::computeGroundTorques(controller->getLqrConfig(), *controller->getModelParams(),
                                         controller->getChassisGeometryParams()->wheel_track,

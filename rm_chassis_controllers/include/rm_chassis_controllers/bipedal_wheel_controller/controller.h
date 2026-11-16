@@ -37,7 +37,7 @@ namespace rm_chassis_controllers
 using Eigen::Matrix;
 
 class BipedalController : public ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
-                                             hardware_interface::EffortJointInterface>,
+                                             hardware_interface::EffortJointInterface, hardware_interface::JointStateInterface>,
                           public BipedalControllerInterface
 {
 public:
@@ -217,6 +217,7 @@ private:
 
   // handles
   hardware_interface::ImuSensorHandle imu_handle_, gimbal_imu_handle_;
+  hardware_interface::JointStateHandle gimbal_yaw_joint_handle_;
   hardware_interface::JointHandle left_wheel_joint_handle_, right_wheel_joint_handle_;
   hardware_interface::JointHandle left_hip_joint_handle_, left_knee_joint_handle_, right_hip_joint_handle_,
       right_knee_joint_handle_;

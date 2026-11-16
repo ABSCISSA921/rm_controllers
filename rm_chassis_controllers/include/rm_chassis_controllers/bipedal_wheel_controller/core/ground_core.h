@@ -17,6 +17,7 @@ struct GroundSample
   Eigen::Quaterniond orientation_world_imu{ Eigen::Quaterniond::Identity() };
   Eigen::Vector3d gyro_imu{ Eigen::Vector3d::Zero() }, specific_force_imu{ Eigen::Vector3d::Zero() };
   double dt{ 0.001 };
+  double gimbal_yaw{ 0. }; // Read-only relative yaw encoder, separate from the six commanded joints.
 };
 
 struct GroundInstallation
@@ -32,6 +33,8 @@ struct GroundCommand
 {
   double forward_velocity{ 0. }, yaw_rate{ 0. }, leg_length{ 0.2 };
   bool complete_stand{ true };
+  bool raw{ false };
+  bool follow{ true };
 };
 
 struct GroundPidGains

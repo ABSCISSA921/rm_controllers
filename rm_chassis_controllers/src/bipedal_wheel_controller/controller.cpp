@@ -24,6 +24,7 @@ bool BipedalController::init(hardware_interface::RobotHW* robot_hw, ros::NodeHan
   ChassisBase::init(robot_hw, root_nh, controller_nh);
 
   imu_handle_ = robot_hw->get<hardware_interface::ImuSensorInterface>()->getHandle("base_imu");
+  gimbal_yaw_joint_handle_ = robot_hw->get<hardware_interface::JointStateInterface>()->getHandle("yaw_joint");
   //  gimbal_imu_handle_ = robot_hw->get<hardware_interface::ImuSensorInterface>()->getHandle("gimbal_imu");
   const std::pair<const char*, hardware_interface::JointHandle*> table[] = {
     { "left_hip_joint", &left_hip_joint_handle_ },     { "left_knee_joint", &left_knee_joint_handle_ },
@@ -136,6 +137,8 @@ void BipedalController::updateEstimation(const ros::Time& time, const ros::Durat
 {
   GroundSample sample;
   sample.dt = period.toSec();
+  sample.gimbal_yaw = gimbal_yaw_joint_handle_.getPosition();
+  chassis_state_.gimbal_yaw = sample.gimbal_yaw;
   for (int i = 0; i < 6; ++i)
   {
     sample.position[i] = joint_handles_[i]->getPosition();
@@ -437,7 +440,7 @@ void BipedalController::pubLegLenStatus(const bool& upstair_flag)
 
 double BipedalController::f_spring_force(double L0)
 {
-  return ground_core::springForce(L0);
+  return ((2094.45f * L0 - 3091.28f) * L0 + 1408.375f) * L0 - 80.91f;
 }
 
 void BipedalController::readVirtualLeg(int side, double pitch_rate, double& carrier_rate)
@@ -519,6 +522,19 @@ void BipedalController::setupVelocityEstimator(ros::NodeHandle& controller_nh)
 
 bool BipedalController::loadLqrParams(ros::NodeHandle& controller_nh, Config& config)
 {
+  controller_nh.param("normal_reference/raw_position_scale", config.raw_position_scale, 1.);
+  controller_nh.param("normal_reference/raw_position_tau", config.raw_position_tau, .2);
+  controller_nh.param("normal_reference/stop_prediction_time", config.stop_prediction_time, 0.);
+  controller_nh.param("normal_reference/stop_prediction_delay", config.stop_prediction_delay, 2.);
+  controller_nh.param("normal_reference/stop_speed_band", config.stop_speed_band, .01);
+  controller_nh.param("normal_reference/stop_yaw_rate_band", config.stop_yaw_rate_band, .1);
+  controller_nh.param("normal_feedback/swing_damping", config.swing_damping, 0.);
+  controller_nh.param("normal_feedback/raw_spin/wheel_cos", config.raw_spin_harmonics(0, 0), 0.);
+  controller_nh.param("normal_feedback/raw_spin/wheel_sin", config.raw_spin_harmonics(0, 1), 0.);
+  controller_nh.param("normal_feedback/raw_spin/swing_cos", config.raw_spin_harmonics(1, 0), 0.);
+  controller_nh.param("normal_feedback/raw_spin/swing_sin", config.raw_spin_harmonics(1, 1), 0.);
+  controller_nh.param("normal_feedback/raw_spin/nominal_yaw_rate", config.raw_spin_nominal_rate, 10.);
+  controller_nh.param("normal_feedback/raw_spin/blend_tau", config.raw_spin_blend_tau, .2);
   auto& model = config.model;
   PhysicalLeg common_leg;
   const std::pair<const char*, double*> parameters[] = { { "lqr_model/gravity", &model.g },

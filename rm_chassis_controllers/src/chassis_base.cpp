@@ -47,6 +47,8 @@ namespace rm_chassis_controllers
 template class ChassisBase<rm_control::RobotStateInterface, hardware_interface::EffortJointInterface>;
 template class ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
                            hardware_interface::EffortJointInterface>;
+template class ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
+                           hardware_interface::EffortJointInterface, hardware_interface::JointStateInterface>;
 
 template <typename... T>
 bool ChassisBase<T...>::init(hardware_interface::RobotHW* robot_hw, ros::NodeHandle& root_nh,
@@ -133,7 +135,11 @@ void ChassisBase<T...>::update(const ros::Time& time, const ros::Duration& perio
   rm_msgs::ChassisCmd cmd_chassis = cmd_rt_buffer_.readFromRT()->cmd_chassis_;
   geometry_msgs::Twist cmd_vel = cmd_rt_buffer_.readFromRT()->cmd_vel_;
 
-  if ((time - cmd_rt_buffer_.readFromRT()->stamp_).toSec() > timeout_)
+  const bool command_timed_out = (time - cmd_rt_buffer_.readFromRT()->stamp_).toSec() > timeout_;
+  const bool raw_to_follow = !command_timed_out && state_ == RAW && cmd_chassis.mode == FOLLOW;
+  const double previous_yaw_rate = ramp_w_->output();
+
+  if (command_timed_out)
   {
     vel_cmd_.x = 0.;
     vel_cmd_.y = 0.;
@@ -174,6 +180,10 @@ void ChassisBase<T...>::update(const ros::Time& time, const ros::Duration& perio
       break;
     case FOLLOW:
       follow(time, period);
+      // FOLLOW recovery keeps its x/y and PID duties; only a valid RAW exit
+      // resumes yaw from the previous effective ramp output.
+      if (raw_to_follow)
+        ramp_w_->clear(previous_yaw_rate);
       break;
     case TWIST:
       twist(time, period);
@@ -264,7 +274,10 @@ void ChassisBase<T...>::raw()
     state_changed_ = false;
     ROS_INFO("[Chassis] Enter RAW");
 
-    recovery();
+    ramp_x_->clear(vel_cmd_.x);
+    ramp_y_->clear(vel_cmd_.y);
+    // Keep the last effective yaw rate so the existing acceleration ramp also
+    // applies to the new RAW request on this transition.
   }
   tfVelToBase(command_source_frame_);
 }
