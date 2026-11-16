@@ -5,6 +5,7 @@
 #pragma once
 
 #include "bipedal_wheel_controller/vmc/VMC.h"
+#include "bipedal_wheel_controller/core/support_mpc.h"
 #include <array>
 #include <string>
 #include <Eigen/Core>
@@ -65,6 +66,7 @@ struct Config
   double raw_spin_nominal_rate{10.}, raw_spin_blend_tau{.2};
   double stop_prediction_time{0.}, stop_prediction_delay{2.};
   double stop_speed_band{.01}, stop_yaw_rate_band{.1};
+  SupportMpcSettings support_mpc;
   PhysicalModel model;
   State10 q{State10::Zero()};
   Input4 r{Input4::Zero()};

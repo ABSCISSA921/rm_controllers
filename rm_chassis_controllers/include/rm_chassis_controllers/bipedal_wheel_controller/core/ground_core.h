@@ -79,7 +79,7 @@ void updateTaskReference(const Config& config, ChassisState& state, NormalFeedba
 Joint6 computeGroundTorques(const Config& config, const ModelParams& model, double wheel_track, ChassisState& state,
                             LegState legs[2], NormalFeedback& feedback, LengthReference& length_reference,
                             const std::array<control_toolbox::Pid*, 2>& leg_pid, control_toolbox::Pid& roll_pid,
-                            const GroundCommand& command);
+                            const GroundCommand& command, SupportMpc* support_mpc = nullptr);
 double springForce(double length);
 }  // namespace ground_core
 
@@ -118,6 +118,7 @@ private:
   ChassisState state_;
   LegState legs_[2];
   NormalFeedback feedback_;
+  SupportMpc support_mpc_;
   VelocityKalmanFilter velocity_filter_;
   std::array<control_toolbox::Pid, 2> leg_pid_;
   control_toolbox::Pid roll_pid_;

@@ -88,6 +88,9 @@ file(GLOB_RECURSE GROUND_CORE_SOURCES
 list(APPEND GROUND_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/bipedal_wheel_controller/base_task.cpp")
 list(REMOVE_ITEM BIPEDAL_SOURCES ${GROUND_CORE_SOURCES})
 add_library(rm_bipedal_ground_core ${GROUND_CORE_SOURCES})
+# Fixed-size Eigen QP arithmetic must be optimized even in an untyped workspace build.
+set_source_files_properties(src/bipedal_wheel_controller/core/support_mpc.cpp
+                           PROPERTIES COMPILE_FLAGS "-O2")
 target_link_libraries(rm_bipedal_ground_core ${catkin_LIBRARIES})
 add_dependencies(rm_bipedal_ground_core ${catkin_EXPORTED_TARGETS})
 

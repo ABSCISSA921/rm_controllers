@@ -88,6 +88,13 @@ protected:
   ChassisState &state() { return controller_.chassis_state_; }
   NormalFeedback &feedback() { return controller_.normal_feedback_; }
   Config &config() { return controller_.lqr_config_; }
+  void enableSupportMpc(double torque_limit = 40.)
+  {
+    config().support_mpc.enabled = true;
+    config().support_mpc.joint_torque_max = torque_limit;
+    controller_.support_mpc_.configure(config().support_mpc, controller_.chassis_geometry_params_->wheel_track);
+  }
+  const SupportMpc::Stats& supportStats() { return controller_.support_mpc_.stats(); }
   void legCommand(double length) { controller_.legCmd_ = length; }
   double observation_time_{0.};
   void observe(double time, double dt = .001)
@@ -282,6 +289,73 @@ TEST_F(BipedalObservationTest, NormalSubtractsEachSpringBeforeVmcMapping)
     EXPECT_NEAR(commands_[2 * side], expected[0], 1e-9);
     EXPECT_NEAR(commands_[2 * side + 1], expected[1], 1e-9);
   }
+}
+
+TEST_F(BipedalObservationTest, SupportMpcKeepsTenStateTorquePortsAndReplacesOnlyAxialFeedback)
+{
+  observe(10.);
+  legCommand(state().length.mean());
+  config().raw_spin_harmonics << .075365, -.033754, -.114516, -.015917;
+  baseMode(rm_msgs::ChassisCmd::RAW);
+  yawCommand(10.);
+  execute();
+  feedback().raw_spin_blend = 1.;
+  execute();
+  const Input4 torque = feedback().output;
+  enableSupportMpc();
+  // Old height and roll gains must not be a parallel feedback path in MPC mode.
+  leg_l_.initPid(1e8, 0., 1e8, 0., 0.);
+  leg_r_.initPid(1e8, 0., 1e8, 0., 0.);
+  roll_.initPid(1e8, 0., 1e8, 0., 0.);
+  execute();
+  EXPECT_TRUE(feedback().output.isApprox(torque, 1e-10));
+  EXPECT_EQ(supportStats().calls, 1u);
+  EXPECT_EQ(supportStats().failures, 0u);
+  for (int side = 0; side < 2; ++side)
+  {
+    auto& vmc = *controller_.getLegState(static_cast<Side>(side)).vmc;
+    double expected[2];
+    vmc.leg_conv(feedback().axial_force[side], feedback().output[2 + side], expected);
+    EXPECT_NEAR(commands_[2 * side], expected[0], 1e-10);
+    EXPECT_NEAR(commands_[2 * side + 1], expected[1], 1e-10);
+    EXPECT_DOUBLE_EQ(commands_[4 + side], torque[side]);
+  }
+}
+
+TEST_F(BipedalObservationTest, SupportMpcRespectsBothMotorBoundsWithUnequalLegGeometry)
+{
+  positions_[2] = 2.55 - M_PI;
+  positions_[3] = M_PI - 2.55;
+  config().coeffs.setZero();
+  enableSupportMpc(2.); // Deliberately make the fixture's motor constraint active.
+  controller_.getModelParams()->f_gravity = 400.; // Request support beyond the motor's available force.
+  observe(10.);
+  legCommand(.28); // Fixture triangle has lb+lw=.30; keep all preview trims valid.
+  for (int k = 0; k < 100; ++k)
+  {
+    execute();
+    for (int joint = 0; joint < 4; ++joint) EXPECT_LE(std::abs(commands_[joint]), 2. + 1e-8);
+  }
+  EXPECT_EQ(supportStats().failures, 0u);
+  EXPECT_EQ(supportStats().calls, 100u);
+  EXPECT_GT(supportStats().constrained, 0u);
+}
+
+TEST_F(BipedalObservationTest, InfeasibleSupportIntervalsReportTheActualZeroJointOutput)
+{
+  config().coeffs.setZero();
+  config().raw_spin_harmonics(1, 0) = 1000.; // Force incompatible motor intervals through the real final Tp port.
+  baseMode(rm_msgs::ChassisCmd::RAW);
+  yawCommand(10.);
+  enableSupportMpc();
+  observe(10.);
+  execute();
+  feedback().raw_spin_blend = 1.;
+  execute();
+  EXPECT_GT(supportStats().failures, 0u);
+  for (double command : commands_) EXPECT_DOUBLE_EQ(command, 0.);
+  EXPECT_TRUE(feedback().output.isZero());
+  EXPECT_TRUE(feedback().axial_force.isZero());
 }
 
 TEST_F(BipedalObservationTest, NormalSwingDampingDissipatesJointPowerWithoutChangingAxialOrWheelOutputs)

@@ -160,6 +160,7 @@ protected:
   void observe(double pitch_rate, const Eigen::Vector2d& carrier_rates);
   Config lqr_config_;
   NormalFeedback normal_feedback_;
+  SupportMpc support_mpc_;
 
 private:
   friend class Normal;

@@ -142,7 +142,7 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
       ground_core::computeGroundTorques(controller->getLqrConfig(), *controller->getModelParams(),
                                         controller->getChassisGeometryParams()->wheel_track,
                                         bipedal_controller->chassis_state_, bipedal_controller->leg_state_, feedback,
-                                        length_reference_, { { legs_[LEFT], legs_[RIGHT] } }, *roll_, ground_command);
+                                        length_reference_, { { legs_[LEFT], legs_[RIGHT] } }, *roll_, ground_command, &bipedal_controller->support_mpc_);
   for (int i = 0; i < 6; ++i)
     joints_[i]->setCommand(commands[i]);
 }

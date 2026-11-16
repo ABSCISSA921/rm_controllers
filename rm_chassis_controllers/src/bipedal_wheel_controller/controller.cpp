@@ -268,6 +268,7 @@ void BipedalController::pubState()
 void BipedalController::starting(const ros::Time& time)
 {
   normal_feedback_ = NormalFeedback{};
+  support_mpc_.reset();
   velocity_kf_.reset();
   balance_mode_ = SIT_DOWN;
   state_ = rm_msgs::ChassisCmd::FALLEN;
@@ -284,6 +285,17 @@ void BipedalController::starting(const ros::Time& time)
 
 void BipedalController::stopping(const ros::Time& time)
 {
+  if (lqr_config_.support_mpc.enabled)
+  {
+    const auto& stats = support_mpc_.stats();
+    ROS_INFO_STREAM("MPC_STATS calls=" << stats.calls << " failures=" << stats.failures
+                    << " constrained=" << stats.constrained << " mean_us="
+                    << (stats.calls ? stats.total_us / stats.calls : 0.) << " max_us=" << stats.max_us
+                    << " over_1ms=" << stats.over_1ms << " max_iterations=" << stats.max_iterations
+                    << " max_kkt=" << stats.max_kkt << " update_calls=" << stats.update_calls
+                    << " update_mean_us=" << (stats.update_calls ? stats.update_total_us / stats.update_calls : 0.)
+                    << " update_max_us=" << stats.update_max_us << " update_over_1ms=" << stats.update_over_1ms);
+  }
   velocity_kf_.reset();
   normal_feedback_ = NormalFeedback{};
   balance_mode_ = BalanceMode::SIT_DOWN;
@@ -535,6 +547,27 @@ bool BipedalController::loadLqrParams(ros::NodeHandle& controller_nh, Config& co
   controller_nh.param("normal_feedback/raw_spin/swing_sin", config.raw_spin_harmonics(1, 1), 0.);
   controller_nh.param("normal_feedback/raw_spin/nominal_yaw_rate", config.raw_spin_nominal_rate, 10.);
   controller_nh.param("normal_feedback/raw_spin/blend_tau", config.raw_spin_blend_tau, .2);
+  auto& support = config.support_mpc;
+  controller_nh.param("support_mpc/enabled", support.enabled, false);
+  if (support.enabled)
+  {
+    const std::pair<const char*, double*> parameters[] = {
+      {"mass", &support.mass}, {"roll_inertia", &support.roll_inertia},
+      {"prediction_dt", &support.prediction_dt}, {"height_weight", &support.weights[0]},
+      {"height_rate_weight", &support.weights[1]}, {"roll_weight", &support.weights[2]},
+      {"roll_rate_weight", &support.weights[3]}, {"force_weight", &support.force_weight},
+      {"common_force_change_weight", &support.common_force_change_weight},
+      {"difference_force_change_weight", &support.difference_force_change_weight}, {"force_min", &support.force_min},
+      {"force_max", &support.force_max}, {"joint_torque_max", &support.joint_torque_max}};
+    for (const auto& entry : parameters)
+      if (!controller_nh.getParam(std::string("support_mpc/") + entry.first, *entry.second) ||
+          !std::isfinite(*entry.second)) return false;
+    if (support.mass <= 0. || support.roll_inertia <= 0. || support.prediction_dt <= 0. ||
+        (support.weights.array() <= 0.).any() || support.force_weight <= 0. ||
+        support.common_force_change_weight < 0. || support.difference_force_change_weight < 0. ||
+        support.force_min > support.force_max || support.joint_torque_max <= 0.)
+      return false;
+  }
   auto& model = config.model;
   PhysicalLeg common_leg;
   const std::pair<const char*, double*> parameters[] = { { "lqr_model/gravity", &model.g },
@@ -598,6 +631,7 @@ bool BipedalController::setupLQR(ros::NodeHandle& controller_nh)
   const auto generated = polyfit(config.q, config.r, report);
   config.coeffs = generated.coeffs;
   lqr_config_ = config;
+  if (config.support_mpc.enabled) support_mpc_.configure(config.support_mpc, chassis_geometry_params_->wheel_track);
   gain_update_buffer_.initRT(generated);
   ROS_INFO("[lqr10] generated from controller source: %u CARE, %u validation points, fit=%g trim=%g pole=%g",
            report.nodes, report.validation_points, report.fit_error, report.equilibrium_error, report.max_real);

@@ -2,6 +2,7 @@
 #include "bipedal_wheel_controller/dynamics/model10.h"
 #include "bipedal_wheel_controller/helper_functions.h"
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+#include <chrono>
 
 namespace rm_chassis_controllers
 {
@@ -261,9 +262,10 @@ void computeFeedback(const Config& config, ChassisState& chassis, NormalFeedback
 Joint6 computeGroundTorques(const Config& config, const ModelParams& model, double wheel_track, ChassisState& chassis,
                             LegState legs[2], NormalFeedback& feedback, LengthReference& length_reference,
                             const std::array<control_toolbox::Pid*, 2>& leg_pid, control_toolbox::Pid& roll_pid,
-                            const GroundCommand& command)
+                            const GroundCommand& command, SupportMpc* support_mpc)
 {
   const double circle = chassis.x_vel * chassis.x[YAW_RATE];
+  if (!feedback.reference_valid && support_mpc) support_mpc->resetControl();
   computeFeedback(config, chassis, feedback, length_reference, command);
   for (int side = 0; side < 2; ++side)
     feedback.output[2 + side] -= config.swing_damping * (chassis.x[DTHETA_L + 2 * side] - chassis.x[BODY_RATE]);
@@ -277,26 +279,99 @@ Joint6 computeGroundTorques(const Config& config, const ModelParams& model, doub
     feedback.output.head<2>().array() += common_input[0];
     feedback.output.tail<2>().array() += common_input[1];
   }
-  const ros::Duration period(chassis.dt);
-  const double roll_force = roll_pid.computeCommand(-chassis.roll, -chassis.roll_rate, period);
-  const double height_error = feedback.base_height_reference - chassis.base_height;
-  const double height_rate_error = feedback.base_height_rate_reference - chassis.base_height_rate;
   const auto rotation = (Eigen::AngleAxisd(chassis.pitch, Eigen::Vector3d::UnitY()) *
                          Eigen::AngleAxisd(chassis.roll, Eigen::Vector3d::UnitX()))
                             .toRotationMatrix();
+  Eigen::Vector2d projection;
   for (int side = 0; side < 2; ++side)
   {
     const auto& pos = legs[side].vmc->getPos();
-    double pid = leg_pid[side]->computeCommand(height_error, height_rate_error, period);
-    clamp(pid, -150., 150.);
-    const double turning = model.M * circle * pos.L0 / wheel_track;
-    const double turning_force = side == LEFT ? -turning : turning;
-    const double roll_component = side == LEFT ? roll_force : -roll_force;
-    const double spring_force = -springForce(pos.L0);
     const Eigen::Vector3d upward(std::sin(pos.theta), 0., std::cos(pos.theta));
-    const double vertical_projection = (rotation * upward).z();
-    feedback.axial_force[side] =
-        (pid + turning_force + model.f_gravity + roll_component) / vertical_projection + spring_force;
+    projection[side] = (rotation * upward).z();
+  }
+  if (config.support_mpc.enabled)
+  {
+    const auto update_start = std::chrono::steady_clock::now();
+    const auto& settings = config.support_mpc;
+    SupportMpc::Input input;
+    input.state << chassis.base_height, chassis.base_height_rate, chassis.roll, chassis.angular_vel.x;
+    // The measured Euler rate offset includes yaw/pitch kinematics. Do not
+    // penalize body p toward zero while yawing at nonzero pitch.
+    const double euler_offset = chassis.roll_rate - chassis.angular_vel.x;
+    input.affine[2] = euler_offset;
+    const double turning = model.M * circle * chassis.length.mean() / wheel_track;
+    input.nominal << model.f_gravity - turning, model.f_gravity + turning;
+    input.lower.setConstant(settings.force_min);
+    input.upper.setConstant(settings.force_max);
+    for (int side = 0; side < 2; ++side)
+    {
+      const auto& pos = legs[side].vmc->getPos();
+      const Eigen::Vector3d tangent(std::cos(pos.theta), 0., -std::sin(pos.theta));
+      input.affine[1] += feedback.output[2 + side] * (rotation * tangent).z() / (pos.L0 * settings.mass);
+      double force_column[2], torque_column[2];
+      legs[side].vmc->leg_conv(1., 0., force_column);
+      legs[side].vmc->leg_conv(0., 1., torque_column);
+      for (int joint = 0; joint < 2; ++joint)
+      {
+        const double coefficient = force_column[joint] / projection[side];
+        const double offset = torque_column[joint] * feedback.output[2 + side] -
+                              force_column[joint] * springForce(pos.L0);
+        if (std::abs(coefficient) < 1e-12)
+        {
+          if (std::abs(offset) > settings.joint_torque_max) input.upper[side] = input.lower[side] - 1.;
+          continue;
+        }
+        const double a = (-settings.joint_torque_max - offset) / coefficient;
+        const double b = (settings.joint_torque_max - offset) / coefficient;
+        input.lower[side] = std::max(input.lower[side], std::min(a, b));
+        input.upper[side] = std::min(input.upper[side], std::max(a, b));
+      }
+    }
+    auto preview = length_reference;
+    double previous_height = feedback.base_height_reference;
+    for (int k = 0; k < SupportMpc::HORIZON; ++k)
+    {
+      preview.update(command.leg_length, settings.prediction_dt, config.length_reference_tau);
+      const auto trim = evaluateEquilibrium(config, Eigen::Vector2d::Constant(preview.position));
+      const double pitch = trim[BODY_PITCH];
+      const double height = config.wheel_radius + std::sin(pitch) * config.hip_midpoint_base.x() -
+                            std::cos(pitch) * config.hip_midpoint_base.z() +
+                            .5 * preview.position * (std::cos(trim[THETA_L]) + std::cos(trim[THETA_R]));
+      input.reference[k] << height, (height - previous_height) / settings.prediction_dt, 0., -euler_offset;
+      previous_height = height;
+    }
+    const auto result = support_mpc->solve(input);
+    support_mpc->recordUpdateTime(
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - update_start).count());
+    if (!result.converged)
+      ROS_ERROR_THROTTLE(1., "Support MPC failed: feasible=%d iterations=%d kkt=%g",
+                         result.feasible, result.iterations, result.kkt);
+    if (!result.feasible)
+    {
+      feedback.output.setZero();
+      feedback.axial_force.setZero();
+      return Joint6::Zero();
+    }
+    for (int side = 0; side < 2; ++side)
+      feedback.axial_force[side] = result.force[side] / projection[side] - springForce(chassis.length[side]);
+  }
+  else
+  {
+    const ros::Duration period(chassis.dt);
+    const double roll_force = roll_pid.computeCommand(-chassis.roll, -chassis.roll_rate, period);
+    const double height_error = feedback.base_height_reference - chassis.base_height;
+    const double height_rate_error = feedback.base_height_rate_reference - chassis.base_height_rate;
+    for (int side = 0; side < 2; ++side)
+    {
+      const auto& pos = legs[side].vmc->getPos();
+      double pid = leg_pid[side]->computeCommand(height_error, height_rate_error, period);
+      clamp(pid, -150., 150.);
+      const double turning = model.M * circle * pos.L0 / wheel_track;
+      const double turning_force = side == LEFT ? -turning : turning;
+      const double roll_component = side == LEFT ? roll_force : -roll_force;
+      feedback.axial_force[side] =
+          (pid + turning_force + model.f_gravity + roll_component) / projection[side] - springForce(pos.L0);
+    }
   }
   double left_torque[2], right_torque[2];
   legs[LEFT].vmc->leg_conv(feedback.axial_force[LEFT], feedback.output[2], left_torque);
@@ -319,6 +394,7 @@ void GroundControllerCore::configure(const GroundCoreParameters& parameters)
   parameters_.lqr.hip_midpoint_base = parameters.installation.hip_midpoint_base;
   state_ = ChassisState{};
   feedback_ = NormalFeedback{};
+  if (parameters.lqr.support_mpc.enabled) support_mpc_.configure(parameters.lqr.support_mpc, parameters.wheel_track);
   velocity_filter_.configure(parameters.velocity_estimator);
   for (int side = 0; side < 2; ++side)
   {
@@ -340,6 +416,7 @@ void GroundControllerCore::enterNormal()
   roll_pid_.reset();
   feedback_.active = false;
   feedback_.reference_valid = false;
+  support_mpc_.resetControl();
 }
 
 void GroundControllerCore::updateObservation(const GroundSample& sample)
@@ -375,6 +452,6 @@ Joint6 GroundControllerCore::step(const GroundSample& sample, const GroundComman
   updateObservation(sample);
   return ground_core::computeGroundTorques(parameters_.lqr, parameters_.model, parameters_.wheel_track, state_, legs_,
                                            feedback_, length_reference_, { { &leg_pid_[LEFT], &leg_pid_[RIGHT] } },
-                                           roll_pid_, command);
+                                           roll_pid_, command, &support_mpc_);
 }
 }  // namespace rm_chassis_controllers
