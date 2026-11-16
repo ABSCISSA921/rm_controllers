@@ -159,6 +159,7 @@ private:
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedChassisStatus>> legged_chassis_status_pub_;
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedLQRStatus>> lqr_status_pub_;
   ros::Time cmd_update_time_;
+  double last_yaw_command_{0.};
   double last_status_time_{-1.};
   uint64_t status_cycle_seq_{0}; // Per controller instance; deliberately retained across stop/start.
   ros::ServiceServer down_5cm_stair_srv_;

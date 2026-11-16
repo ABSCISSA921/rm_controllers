@@ -91,6 +91,13 @@ bool BipedalController::down5cmStairSrvCallback(std_srvs::Trigger::Request &req,
 
 void BipedalController::moveJoint(const ros::Time &time, const ros::Duration &period)
 {
+  // Preserve yaw-command continuity when ChassisBase reseeds the ramp on a mode change.
+  const double yaw_target = vel_cmd_.z;
+  ramp_w_->clear(last_yaw_command_);
+  ramp_w_->input(yaw_target);
+  vel_cmd_.z = ramp_w_->output();
+  last_yaw_command_ = vel_cmd_.z;
+
   const auto &gain = *gain_update_buffer_.readFromRT();
   lqr_config_.coeffs = gain.coeffs;
   lqr_config_.q = gain.q;
@@ -326,6 +333,7 @@ void BipedalController::starting(const ros::Time &time)
   ramp_x_->clear(0.);
   ramp_y_->clear(0.);
   ramp_w_->clear(0.);
+  last_yaw_command_ = 0.;
   ROS_INFO("[lqr10] Started");
 }
 
