@@ -53,6 +53,9 @@ public:
    */
   void leg_spd(double dphi1, double dphi4);
 
+  // Discard velocity history; the next leg_spd() seeds it from the new measurement.
+  void resetSpeedFilter();
+
   /**
    * @brief Convert Cartesian forces/torques to joint torques.
    *
@@ -139,10 +142,11 @@ private:
   double phi1_, phi4_;
   double dphi1_, dphi4_;
   LegPos pos_;
-  LegSpd spd_;
+  LegSpd spd_{};
   LegForce force_real_;
 
   double l1_, l2_, l3_, l4_, l5_;
+  bool speed_filter_initialized_{ false };
 };
 using VMCPtr = std::shared_ptr<VMC>;
 }  // namespace rm_chassis_controllers

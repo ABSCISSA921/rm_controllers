@@ -272,6 +272,8 @@ void BipedalController::starting(const ros::Time& time)
   normal_feedback_ = NormalFeedback{};
   support_mpc_.reset();
   velocity_kf_.reset();
+  for (auto& leg : leg_state_)
+    leg.vmc->resetSpeedFilter();
   balance_mode_ = SIT_DOWN;
   state_ = rm_msgs::ChassisCmd::FALLEN;
   complete_stand_ = overturn_ = false;

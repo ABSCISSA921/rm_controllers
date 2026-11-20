@@ -42,18 +42,25 @@ void VMC::leg_pos(double phi1, double phi4)
 
 void VMC::leg_spd(double dphi1, double dphi4)
 {
-  static double last_L0_spd = J_[0][0] * dphi1 + J_[0][1] * dphi4;
-  static double last_theta_spd = J_[1][0] * dphi1 + J_[1][1] * dphi4;
-
   // 速度映射
-  spd_.dL0 = J_[0][0] * dphi1 + J_[0][1] * dphi4;     // dl0
-  spd_.dTheta = J_[1][0] * dphi1 + J_[1][1] * dphi4;  // dphi0
+  const double L0_spd = J_[0][0] * dphi1 + J_[0][1] * dphi4;
+  const double theta_spd = J_[1][0] * dphi1 + J_[1][1] * dphi4;
+  if (!speed_filter_initialized_)
+  {
+    spd_ = { L0_spd, theta_spd };
+    speed_filter_initialized_ = true;
+    return;
+  }
 
-  // leg_spd lp filter
-  spd_.dL0 = 0.4 * spd_.dL0 + 0.6 * last_L0_spd;
-  last_L0_spd = spd_.dL0;
-  spd_.dTheta = 0.4 * spd_.dTheta + 0.6 * last_theta_spd;
-  last_theta_spd = spd_.dTheta;
+  // The previous filter output belongs to this VMC instance only.
+  spd_.dL0 = 0.4 * L0_spd + 0.6 * spd_.dL0;
+  spd_.dTheta = 0.4 * theta_spd + 0.6 * spd_.dTheta;
+}
+
+void VMC::resetSpeedFilter()
+{
+  spd_ = LegSpd{};
+  speed_filter_initialized_ = false;
 }
 
 void VMC::leg_conv(double F, double Tp, double* T)
