@@ -90,6 +90,7 @@ list(REMOVE_ITEM BIPEDAL_SOURCES ${GROUND_CORE_SOURCES})
 add_library(rm_bipedal_ground_core ${GROUND_CORE_SOURCES})
 # Fixed-size Eigen QP arithmetic must be optimized even in an untyped workspace build.
 set_source_files_properties(src/bipedal_wheel_controller/core/support_mpc.cpp
+                           src/bipedal_wheel_controller/estimation/height_observer.cpp
                            PROPERTIES COMPILE_FLAGS "-O2")
 target_link_libraries(rm_bipedal_ground_core ${catkin_LIBRARIES})
 add_dependencies(rm_bipedal_ground_core ${catkin_EXPORTED_TARGETS})
@@ -150,7 +151,7 @@ install(
 if(CATKIN_ENABLE_TESTING)
   find_package(rostest REQUIRED)
   add_rostest_gtest(bipedal_observation_test test/bipedal_observation.test
-                    test/bipedal_observation_test.cpp test/chassis_base_transition_test.cpp)
+                    test/bipedal_observation_test.cpp test/chassis_base_transition_test.cpp test/height_observer_test.cpp)
   if(TARGET bipedal_observation_test)
     target_link_libraries(bipedal_observation_test ${PROJECT_NAME} ${catkin_LIBRARIES})
   endif()

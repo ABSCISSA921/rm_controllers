@@ -95,6 +95,20 @@ protected:
     controller_.support_mpc_.configure(config().support_mpc, controller_.chassis_geometry_params_->wheel_track);
   }
   const SupportMpc::Stats& supportStats() { return controller_.support_mpc_.stats(); }
+  HeightObserver& heightObserver() { return controller_.support_mpc_.heightObserver(); }
+  void observeInstalledImu(const Eigen::Vector3d& position)
+  {
+    geometry_msgs::TransformStamped transform;
+    transform.header.frame_id = "base_link";
+    transform.child_frame_id = "test_imu_frame";
+    transform.transform.rotation.w = 1.;
+    transform.transform.translation.x = position.x();
+    transform.transform.translation.y = position.y();
+    transform.transform.translation.z = position.z();
+    ASSERT_TRUE(transforms_.setTransform(transform, "test", true));
+    controller_.updateEstimation(ros::Time(10.), ros::Duration(.001));
+    EXPECT_TRUE(config().imu_position_base.isApprox(position, 1e-12));
+  }
   void legCommand(double length) { controller_.legCmd_ = length; }
   double observation_time_{0.};
   void observe(double time, double dt = .001)
@@ -302,6 +316,8 @@ TEST_F(BipedalObservationTest, SupportMpcKeepsTenStateTorquePortsAndReplacesOnly
   feedback().raw_spin_blend = 1.;
   execute();
   const Input4 torque = feedback().output;
+  config().support_mpc.height_observer.enabled = true;
+  observeInstalledImu(Eigen::Vector3d(.15962, 0., -.099125));
   enableSupportMpc();
   // Old height and roll gains must not be a parallel feedback path in MPC mode.
   leg_l_.initPid(1e8, 0., 1e8, 0., 0.);
@@ -311,6 +327,8 @@ TEST_F(BipedalObservationTest, SupportMpcKeepsTenStateTorquePortsAndReplacesOnly
   EXPECT_TRUE(feedback().output.isApprox(torque, 1e-10));
   EXPECT_EQ(supportStats().calls, 1u);
   EXPECT_EQ(supportStats().failures, 0u);
+  EXPECT_NEAR(heightObserver().output().height, state().base_height, 1e-12);
+  EXPECT_NEAR(heightObserver().output().velocity, state().base_height_rate, 1e-12);
   for (int side = 0; side < 2; ++side)
   {
     auto& vmc = *controller_.getLegState(static_cast<Side>(side)).vmc;
@@ -320,6 +338,34 @@ TEST_F(BipedalObservationTest, SupportMpcKeepsTenStateTorquePortsAndReplacesOnly
     EXPECT_NEAR(commands_[2 * side + 1], expected[1], 1e-10);
     EXPECT_DOUBLE_EQ(commands_[4 + side], torque[side]);
   }
+}
+
+TEST_F(BipedalObservationTest, SupportObserverSurvivesBaseModeChangesAndResetsOnNormalReentry)
+{
+  config().coeffs.setZero();
+  config().support_mpc.height_observer.enabled = true;
+  observeInstalledImu(Eigen::Vector3d(.15962, 0., -.099125));
+  enableSupportMpc();
+  observe(10.);
+  legCommand(state().length.mean());
+  execute();
+  for (int k = 0; k < 1000; ++k)
+    heightObserver().update(.001, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Vector3d(0., 0., 9.89), config().imu_position_base, state().base_height, 0.);
+  const double learned_bias = heightObserver().output().bias;
+  ASSERT_GT(learned_bias, .001);
+  state().linear_acc.z = 9.89;
+  baseMode(rm_msgs::ChassisCmd::RAW);
+  execute();
+  EXPECT_GT(heightObserver().output().bias, .99 * learned_bias);
+  baseMode(rm_msgs::ChassisCmd::FOLLOW);
+  execute();
+  EXPECT_GT(heightObserver().output().bias, .99 * learned_bias);
+  reenter();
+  execute();
+  EXPECT_DOUBLE_EQ(heightObserver().output().bias, 0.);
+  EXPECT_NEAR(heightObserver().output().height, state().base_height, 1e-12);
+  EXPECT_NEAR(heightObserver().output().velocity, state().base_height_rate, 1e-12);
 }
 
 TEST_F(BipedalObservationTest, SupportMpcRespectsBothMotorBoundsWithUnequalLegGeometry)

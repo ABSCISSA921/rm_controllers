@@ -161,6 +161,8 @@ void BipedalController::updateEstimation(const ros::Time& time, const ros::Durat
     installation.imu_position_base << position.x, position.y, position.z;
     overturn_ = ground_core::transformImu(sample, installation, chassis_state_, rotation_world_base_);
     imu_position_base_ = installation.imu_position_base;
+    // TF installation is first available after setupLQR(), before Normal executes.
+    lqr_config_.imu_position_base = installation.imu_position_base;
   }
   catch (tf2::TransformException& ex)
   {
@@ -567,6 +569,21 @@ bool BipedalController::loadLqrParams(ros::NodeHandle& controller_nh, Config& co
         support.common_force_change_weight < 0. || support.difference_force_change_weight < 0. ||
         support.force_min > support.force_max || support.joint_torque_max <= 0.)
       return false;
+    auto& height = support.height_observer;
+    controller_nh.param("support_mpc/height_observer/enabled", height.enabled, false);
+    if (height.enabled)
+    {
+      controller_nh.param("support_mpc/height_observer/acceleration_lagged", height.acceleration_lagged, true);
+      const std::pair<const char*, double*> observer_parameters[] = {
+        {"acceleration_density", &height.acceleration_density}, {"bias_density", &height.bias_density},
+        {"geometry_stddev", &height.geometry_stddev}, {"initial_velocity_stddev", &height.initial_velocity_stddev},
+        {"initial_bias_stddev", &height.initial_bias_stddev}};
+      for (const auto& entry : observer_parameters)
+        if (!controller_nh.getParam(std::string("support_mpc/height_observer/") + entry.first, *entry.second) ||
+            !std::isfinite(*entry.second)) return false;
+      if (height.acceleration_density < 0. || height.bias_density < 0. || height.geometry_stddev <= 0. ||
+          height.initial_velocity_stddev < 0. || height.initial_bias_stddev < 0.) return false;
+    }
   }
   auto& model = config.model;
   PhysicalLeg common_leg;
@@ -610,6 +627,7 @@ bool BipedalController::loadLqrParams(ros::NodeHandle& controller_nh, Config& co
   config.uff = staticFeedforward(model);
   config.wheel_radius = wheel_radius_;
   config.hip_midpoint_base = hip_midpoint_base_;
+  config.imu_position_base = imu_position_base_;
   return true;
 }
 

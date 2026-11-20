@@ -295,6 +295,15 @@ Joint6 computeGroundTorques(const Config& config, const ModelParams& model, doub
     const auto& settings = config.support_mpc;
     SupportMpc::Input input;
     input.state << chassis.base_height, chassis.base_height_rate, chassis.roll, chassis.angular_vel.x;
+    if (settings.height_observer.enabled)
+    {
+      const Eigen::Vector3d gyro(chassis.angular_vel.x, chassis.angular_vel.y, chassis.angular_vel.z);
+      const Eigen::Vector3d specific_force(chassis.linear_acc.x, chassis.linear_acc.y, chassis.linear_acc.z);
+      const auto height = support_mpc->heightObserver().update(chassis.dt, rotation, gyro, specific_force,
+          config.imu_position_base, chassis.base_height, chassis.base_height_rate);
+      // Only the support state changes. Keep the original K10 and horizontal KF contracts.
+      input.state.head<2>() << height.height, height.velocity;
+    }
     // The measured Euler rate offset includes yaw/pitch kinematics. Do not
     // penalize body p toward zero while yawing at nonzero pitch.
     const double euler_offset = chassis.roll_rate - chassis.angular_vel.x;
@@ -392,6 +401,7 @@ void GroundControllerCore::configure(const GroundCoreParameters& parameters)
 {
   parameters_ = parameters;
   parameters_.lqr.hip_midpoint_base = parameters.installation.hip_midpoint_base;
+  parameters_.lqr.imu_position_base = parameters.installation.imu_position_base;
   state_ = ChassisState{};
   feedback_ = NormalFeedback{};
   if (parameters.lqr.support_mpc.enabled) support_mpc_.configure(parameters.lqr.support_mpc, parameters.wheel_track);

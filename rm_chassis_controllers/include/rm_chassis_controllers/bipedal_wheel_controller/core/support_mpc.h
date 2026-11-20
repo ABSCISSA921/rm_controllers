@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bipedal_wheel_controller/estimation/height_observer.h"
 #include <Eigen/Cholesky>
 #include <array>
 #include <cstdint>
@@ -14,6 +15,7 @@ struct SupportMpcSettings
   Eigen::Vector4d weights{1.62e6, 3.e4, 1.6e6, 2000.};
   double force_weight{1.}, common_force_change_weight{.1}, difference_force_change_weight{.1};
   double force_min{0.}, force_max{300.}, joint_torque_max{40.};
+  HeightObserverSettings height_observer;
 };
 
 // Four-state local model [base height, height rate, Euler roll, body gyro p].
@@ -59,9 +61,11 @@ public:
   const Vector& lastGradient() const { return gradient_; }
   const Vector& lastSolution() const { return solution_; }
   const Eigen::Matrix4d& terminalCost() const { return terminal_; }
+  HeightObserver& heightObserver() { return height_observer_; }
 
 private:
   SupportMpcSettings settings_;
+  HeightObserver height_observer_;
   Eigen::Matrix4d transition_{Eigen::Matrix4d::Identity()}, terminal_{Eigen::Matrix4d::Zero()};
   Eigen::Matrix2d force_change_cost_{Eigen::Matrix2d::Zero()};
   std::array<Prediction, HORIZON> prediction_;

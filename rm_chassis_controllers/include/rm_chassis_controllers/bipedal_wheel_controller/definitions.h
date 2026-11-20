@@ -55,6 +55,7 @@ struct GainUpdate
 struct Config
 {
   Eigen::Vector3d hip_midpoint_base{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d imu_position_base{Eigen::Vector3d::Zero()};
   Eigen::Matrix<double, 10, 40> coeffs{Eigen::Matrix<double, 10, 40>::Zero()};
   Eigen::Matrix<double, 2, 2> domain{Eigen::Matrix<double, 2, 2>::Zero()};
   Input4 uff{Input4::Zero()};

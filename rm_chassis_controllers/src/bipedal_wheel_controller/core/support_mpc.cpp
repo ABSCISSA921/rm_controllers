@@ -9,6 +9,7 @@ namespace rm_chassis_controllers
 void SupportMpc::configure(const SupportMpcSettings& settings, double track)
 {
   settings_ = settings;
+  height_observer_.configure(settings.height_observer);
   const double dt = settings.prediction_dt;
   transition_.setIdentity();
   transition_(0, 1) = transition_(2, 3) = dt;
@@ -62,6 +63,7 @@ void SupportMpc::resetControl()
 {
   initialized_ = false;
   previous_.setZero();
+  height_observer_.reset();
 }
 
 void SupportMpc::reset()
