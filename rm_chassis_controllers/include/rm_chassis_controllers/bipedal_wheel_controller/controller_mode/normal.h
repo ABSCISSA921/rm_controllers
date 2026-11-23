@@ -2,7 +2,6 @@
 #include <control_toolbox/pid.h>
 #include <hardware_interface/joint_command_interface.h>
 #include "mode_base.h"
-#include "bipedal_wheel_controller/normal_reference.h"
 
 namespace rm_chassis_controllers
 {
@@ -25,6 +24,10 @@ public:
   }
 
 private:
+  friend class BipedalObservationTest;  // Offline regression of the real reference generator.
+  void updateTaskReference(double velocity_reference, double yaw_rate, double requested_length);
+  void computeFeedback(double velocity_reference, double yaw_rate, double requested_length);
+  Joint6 computeGroundTorques(double velocity_reference, double yaw_rate, double requested_length);
   void requestMode(int mode);
   void executeJump(const ros::Time& time, const ros::Duration& period);
   std::vector<control_toolbox::Pid*> thetas_;
@@ -34,6 +37,5 @@ private:
   std::vector<hardware_interface::JointHandle*> joints_;
   std::vector<control_toolbox::Pid*> legs_;
   control_toolbox::Pid* roll_;
-  LengthReference length_reference_;
 };
 }  // namespace rm_chassis_controllers

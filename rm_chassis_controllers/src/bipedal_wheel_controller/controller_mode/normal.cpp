@@ -1,6 +1,5 @@
 #include "bipedal_wheel_controller/controller_mode/normal.h"
 #include "bipedal_wheel_controller/controller.h"
-#include "bipedal_wheel_controller/core/ground_core.h"
 namespace rm_chassis_controllers
 {
 Normal::Normal(BipedalControllerInterface* c, const std::vector<hardware_interface::JointHandle*>& joints,
@@ -29,7 +28,6 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   {
     jump_phase_ = IDLE;
     jump_dwell_ = 0.;
-    length_reference_.reset((lp.L0 + rp.L0) / 2.);
     roll_->reset();
     for (auto* pid : legs_)
       pid->reset();
@@ -131,20 +129,122 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
     }
   }
   bipedal_controller->updateGroundVelocity();
-  GroundCommand ground_command;
-  ground_command.forward_velocity = command.x;
-  ground_command.yaw_rate = command.z;
-  ground_command.leg_length = requested_length;
-  ground_command.complete_stand = complete_stand;
-  ground_command.raw = controller->getBaseState() == rm_msgs::ChassisCmd::RAW;
-  ground_command.follow = controller->getBaseState() == rm_msgs::ChassisCmd::FOLLOW;
-  const auto commands =
-      ground_core::computeGroundTorques(controller->getLqrConfig(), *controller->getModelParams(),
-                                        controller->getChassisGeometryParams()->wheel_track,
-                                        bipedal_controller->chassis_state_, bipedal_controller->leg_state_, feedback,
-                                        length_reference_, { { legs_[LEFT], legs_[RIGHT] } }, *roll_, ground_command);
+  const double velocity_reference = complete_stand ? command.x : 0.;
+  const auto commands = computeGroundTorques(velocity_reference, command.z, requested_length);
   for (int i = 0; i < 6; ++i)
     joints_[i]->setCommand(commands[i]);
+}
+
+void Normal::updateTaskReference(double velocity_reference, double yaw_rate, double requested_length)
+{
+  const auto& config = controller->getLqrConfig();
+  const auto& chassis = controller->getChassisState();
+  auto& feedback = controller->getNormalFeedback();
+  if (!feedback.reference_valid)
+  {
+    feedback.reference.setZero();
+    feedback.reference[YAW] = chassis.x[YAW];
+    feedback.base_position_reference = chassis.base_position_world;
+    feedback.reference_valid = true;
+  }
+  const State10 equilibrium = evaluateEquilibrium(config, Eigen::Vector2d::Constant(requested_length));
+  for (int i : { THETA_L, THETA_R, BODY_PITCH })
+  {
+    feedback.reference[i] = equilibrium[i];
+    feedback.reference[i + 1] = 0.;
+  }
+  feedback.reference[YAW_RATE] = yaw_rate;
+  feedback.reference[YAW] += yaw_rate * chassis.dt;
+  const Eigen::Vector3d forward(std::cos(chassis.yaw), std::sin(chassis.yaw), 0.);
+  // ChassisBase has already expressed the command in the measured base frame.
+  feedback.base_velocity_reference = forward * velocity_reference;
+  feedback.reference[V] = velocity_reference;
+
+  // Match series_leg_new_controller's low-speed, near-zero-command position feedback.
+  constexpr double position_hold_speed = .5;     // m/s, wheel-midpoint V.
+  constexpr double position_hold_command = .01;  // m/s, processed forward command.
+  const bool hold_position = controller->getBaseState() != rm_msgs::ChassisCmd::RAW &&
+                             std::abs(chassis.x[V]) <= position_hold_speed &&
+                             std::abs(controller->getVelCmd().x) <= position_hold_command;
+  if (!hold_position)
+    feedback.base_position_reference = chassis.base_position_world;
+  // Release the whole S error, including the wheel offset, without clearing odometry.
+  feedback.reference[S] = chassis.x[S];
+  if (!hold_position)
+    return;
+
+  const auto rotation = (Eigen::AngleAxisd(chassis.yaw, Eigen::Vector3d::UnitZ()) *
+                         Eigen::AngleAxisd(chassis.pitch, Eigen::Vector3d::UnitY()) *
+                         Eigen::AngleAxisd(chassis.roll, Eigen::Vector3d::UnitX()))
+                            .toRotationMatrix();
+  const auto actual_base = observeBaseTask(chassis, rotation, config.hip_midpoint_base, config.wheel_radius);
+  const double actual_wheel_offset = forward.dot(rotation * actual_base.wheel_midpoint_base);
+  const double pitch_reference = feedback.reference[BODY_PITCH];
+  double reference_wheel_offset = std::cos(pitch_reference) * config.hip_midpoint_base.x() +
+                                  std::sin(pitch_reference) * config.hip_midpoint_base.z();
+  for (int side = 0; side < 2; ++side)
+  {
+    const double angle = feedback.reference[THETA_L + 2 * side];
+    reference_wheel_offset -= .5 * requested_length * std::sin(angle);
+  }
+  const double base_position_error =
+      forward.head<2>().dot(chassis.base_position_world - feedback.base_position_reference);
+  // Lift the world-base task into the retained wheel-coordinate model.  The
+  // observed wheel integral stays continuous, including while spinning in RAW.
+  const double wheel_position_error = base_position_error + actual_wheel_offset - reference_wheel_offset;
+  feedback.reference[S] = chassis.x[S] - wheel_position_error;
+}
+
+void Normal::computeFeedback(double velocity_reference, double yaw_rate, double requested_length)
+{
+  updateTaskReference(velocity_reference, yaw_rate, requested_length);
+  const auto& config = controller->getLqrConfig();
+  const auto& chassis = controller->getChassisState();
+  auto& feedback = controller->getNormalFeedback();
+  Gain10 gain;
+  Input4 feedforward;
+  evaluate(config, chassis.length, gain, feedforward);
+  feedback.output = feedforward - gain * (chassis.x - feedback.reference);
+  feedback.active = true;
+}
+
+Joint6 Normal::computeGroundTorques(double velocity_reference, double yaw_rate, double requested_length)
+{
+  const auto& chassis = controller->getChassisState();
+  const auto& model = *controller->getModelParams();
+  const double wheel_track = controller->getChassisGeometryParams()->wheel_track;
+  auto& feedback = controller->getNormalFeedback();
+  const double circle = chassis.x_vel * chassis.x[YAW_RATE];
+  computeFeedback(velocity_reference, yaw_rate, requested_length);
+  const ros::Duration period(chassis.dt);
+  const double roll_force = roll_->computeCommand(-chassis.roll, -chassis.roll_rate, period);
+  const double length_error = requested_length - chassis.length.mean();
+  const double length_rate_error = -chassis.dlength.mean();
+  const auto rotation = (Eigen::AngleAxisd(chassis.pitch, Eigen::Vector3d::UnitY()) *
+                         Eigen::AngleAxisd(chassis.roll, Eigen::Vector3d::UnitX()))
+                            .toRotationMatrix();
+  for (int side = 0; side < 2; ++side)
+  {
+    const auto& pos = controller->getLegState(static_cast<Side>(side)).vmc->getPos();
+    double pid = legs_[side]->computeCommand(length_error, length_rate_error, period);
+    clamp(pid, -150., 150.);
+    const double turning = model.M * circle * pos.L0 / wheel_track;
+    const double turning_force = side == LEFT ? -turning : turning;
+    const double roll_component = side == LEFT ? roll_force : -roll_force;
+    const double spring_force = -controller->f_spring_force(pos.L0);
+    const Eigen::Vector3d upward(std::sin(pos.theta), 0., std::cos(pos.theta));
+    const double vertical_projection = (rotation * upward).z();
+    // Length PID acts directly at the axial port; only the vertical support
+    // components require conversion through the leg projection.
+    feedback.axial_force[side] =
+        pid + (turning_force + model.f_gravity + roll_component) / vertical_projection + spring_force;
+  }
+  double left_torque[2], right_torque[2];
+  controller->getLegState(LEFT).vmc->leg_conv(feedback.axial_force[LEFT], feedback.output[2], left_torque);
+  controller->getLegState(RIGHT).vmc->leg_conv(feedback.axial_force[RIGHT], feedback.output[3], right_torque);
+  Joint6 output;
+  output << left_torque[0], left_torque[1], right_torque[0], right_torque[1], feedback.output[0], feedback.output[1];
+  return output;
 }
 
 void Normal::requestMode(int mode)

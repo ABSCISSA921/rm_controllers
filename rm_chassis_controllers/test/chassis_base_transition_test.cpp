@@ -67,7 +67,7 @@ private:
 };
 }  // namespace
 
-TEST(ChassisBaseTransition, RawToFollowKeepsPreviousYawAndOriginalLinearRamps)
+TEST(ChassisBaseTransition, RawToFollowUsesOriginalRecoveryAndLinearRamps)
 {
   for (double previous : {10., -10.})
   {
@@ -76,7 +76,9 @@ TEST(ChassisBaseTransition, RawToFollowKeepsPreviousYawAndOriginalLinearRamps)
     const double direction = previous > 0. ? -1. : 1.;
     chassis.command(rm_msgs::ChassisCmd::FOLLOW, 0., direction * 2.);
     chassis.update(ros::Time(10.), ros::Duration(.001));
-    EXPECT_NEAR(chassis.output().z, previous + direction * .015, 1e-12);
+    // The reference branch resets yaw to the incoming angular command (zero)
+    // before ramping toward the FOLLOW target.
+    EXPECT_NEAR(chassis.output().z, direction * .015, 1e-12);
     EXPECT_NEAR(chassis.output().x, .202, 1e-12);
     EXPECT_NEAR(chassis.output().y, -.202, 1e-12);
     for (int i = 1; i < 100; ++i)

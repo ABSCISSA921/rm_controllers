@@ -37,7 +37,7 @@ namespace rm_chassis_controllers
 using Eigen::Matrix;
 
 class BipedalController : public ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
-                                             hardware_interface::EffortJointInterface, hardware_interface::JointStateInterface>,
+                                             hardware_interface::EffortJointInterface>,
                           public BipedalControllerInterface
 {
 public:
@@ -164,8 +164,10 @@ protected:
 private:
   friend class Normal;
   friend class BipedalObservationTest;  // Offline regression of the real observation/mode functions.
-  void updateEstimation(const ros::Time& time, const ros::Duration& period);
+  void updateEstimation(const ros::Time& time);
+  void updateVirtualLegs(const Joint6& position, const Joint6& velocity);
   void updateChassisState();
+  void updateBaseObservation();
   void publishMode();
   void publishCompatibilityStatus(const ros::Time& time);
   ControlParams action_params_;
@@ -217,7 +219,6 @@ private:
 
   // handles
   hardware_interface::ImuSensorHandle imu_handle_, gimbal_imu_handle_;
-  hardware_interface::JointStateHandle gimbal_yaw_joint_handle_;
   hardware_interface::JointHandle left_wheel_joint_handle_, right_wheel_joint_handle_;
   hardware_interface::JointHandle left_hip_joint_handle_, left_knee_joint_handle_, right_hip_joint_handle_,
       right_knee_joint_handle_;
@@ -242,6 +243,7 @@ private:
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedChassisStatus>> legged_chassis_status_pub_;
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedLQRStatus>> lqr_status_pub_;
   ros::Time cmd_update_time_;
+  double last_yaw_command_{ 0. };
   double last_status_time_{ -1. };
   uint64_t status_cycle_seq_{ 0 };  // Per controller instance; deliberately retained across stop/start.
   ros::ServiceServer down_5cm_stair_srv_;
