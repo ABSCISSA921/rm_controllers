@@ -1,0 +1,497 @@
+#include <gtest/gtest.h>
+#include "bipedal_wheel_controller/controller_mode/jump.h"
+#include "bipedal_wheel_controller/estimation/velocity_kf.h"
+#include <array>
+#include <cmath>
+#include <limits>
+
+using namespace rm_chassis_controllers;
+
+namespace
+{
+class JumpTest : public ::testing::Test
+{
+protected:
+  JumpParams p;
+  JumpStateMachine fsm;
+  ChassisState s;
+  JumpStateMachine::Command cmd;
+  JumpStateMachine::Decision out;
+  std::array<Eigen::Matrix2d, 2> J;
+  Eigen::Vector2d springs{ Eigen::Vector2d::Constant(30.0) };
+  Input4 lqr_u{ Input4::Zero() };
+
+  void SetUp() override
+  {
+    p.enabled = true;
+    fsm.configure(p);
+    s = ChassisState{};
+    cmd = JumpStateMachine::Command{};
+    cmd.ready = cmd.ground_allowed = true;
+    cmd.ordinary_length = 0.15;
+    cmd.wheel_radius = 0.06;
+    cmd.normal_gravity = 125.0;
+    cmd.normal_leg_kp = 700.0;
+    cmd.normal_leg_ki = 80.0;
+    cmd.normal_leg_kd = 55.0;
+    cmd.normal_leg_imax = 10.0;
+    s.velocity_valid = true;
+    s.length.setConstant(0.12);
+    s.dt = 0.001;
+    s.linear_acc.z = 9.81;
+    J[0] << -0.15, -0.15, 0.25, -0.25;
+    J[1] = J[0];
+    contact(ContactState::CONTACT);
+  }
+
+  void contact(ContactState state, bool air_cand = false, bool contact_cand = false)
+  {
+    for (auto& leg : s.contact.legs)
+    {
+      leg.valid = true;
+      leg.state = state;
+      leg.airborne_candidate = air_cand || (state == ContactState::AIRBORNE);
+      leg.contact_candidate = contact_cand || (state == ContactState::CONTACT);
+    }
+  }
+
+  void tick(int count = 1, bool with_compute = true)
+  {
+    for (int k = 0; k < count; ++k)
+    {
+      cmd.time += s.dt;
+      s.contact.sample_time = cmd.time - s.dt;
+      out = fsm.stepPhase(s, cmd);
+      if (with_compute && out.active)
+        fsm.computeCommand(s, cmd, lqr_u, J, springs);
+    }
+  }
+
+  void enterDrive()
+  {
+    cmd.request = true;
+    tick(41);
+    ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+  }
+
+  void enterAirborne()
+  {
+    enterDrive();
+    s.length.setConstant(0.255);
+    tick();
+    ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+    contact(ContactState::AIRBORNE);
+    tick(14);
+    ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+    ASSERT_TRUE(out.was_air);
+  }
+};
+
+TEST_F(JumpTest, StartupAndReentryConsumeExistingHighLevel)
+{
+  fsm.reset(true);
+  cmd.request = true;
+  tick(10);
+  EXPECT_FALSE(out.active);
+  cmd.request = false;
+  tick();
+  cmd.request = true;
+  tick();
+  ASSERT_TRUE(out.active);
+  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+  fsm.reset(true);
+  tick();
+  EXPECT_FALSE(out.active);
+}
+
+TEST_F(JumpTest, RejectionConsumesEdgeUntilNextRisingEdge)
+{
+  cmd.ready = false;
+  cmd.request = true;
+  tick();
+  EXPECT_FALSE(out.active);
+  cmd.ready = true;
+  tick(20);
+  EXPECT_FALSE(out.active);
+  cmd.request = false;
+  tick();
+  cmd.request = true;
+  tick();
+  EXPECT_TRUE(out.active);
+  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+}
+
+TEST_F(JumpTest, PureConfirmedTouchdownRejects100msUnconfirmedCandidatePulses)
+{
+  enterAirborne();
+  // Sustained unconfirmed candidate_contact for 100 ms must NEVER trigger LANDING.
+  for (int i = 0; i < 100; ++i)
+  {
+    contact(ContactState::AIRBORNE, false, true);
+    tick();
+    EXPECT_EQ(out.phase, JumpPhase::AIRBORNE);
+  }
+  // Confirmed ContactState::CONTACT immediately enters LANDING.
+  contact(ContactState::CONTACT);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_TRUE(out.entered_landing);
+}
+
+TEST_F(JumpTest, TapRequestCompletesFullFlightAnd250msFilteredIdleDwell)
+{
+  cmd.request = true;
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+  cmd.request = false;  // Released immediately.
+  tick(40);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+
+  s.length.setConstant(0.255);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  contact(ContactState::AIRBORNE);
+  tick(14);
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+
+  s.length.setConstant(0.14);
+  contact(ContactState::CONTACT);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+
+  // Even with +/-0.10 m/s dlength spikes, LANDING completes cleanly to IDLE at 0.60 s (no 6-check stall).
+  bool saw_returned_idle = false;
+  for (int i = 0; i < 650; ++i)
+  {
+    s.dlength.setConstant(0.10 * ((i % 2 == 0) ? 1.0 : -1.0));
+    tick();
+    saw_returned_idle |= out.returned_idle;
+  }
+  EXPECT_EQ(out.phase, JumpPhase::IDLE);
+  EXPECT_FALSE(out.active);
+  EXPECT_TRUE(saw_returned_idle);
+
+  // Respect cooldown before second jump, then allow re-entry after cooldown.
+  cmd.request = true;
+  tick();
+  EXPECT_FALSE(out.active);
+  cmd.time += p.cooldown + 0.1;
+  cmd.request = false;
+  tick();
+  cmd.request = true;
+  tick();
+  EXPECT_TRUE(out.active);
+  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+}
+
+TEST_F(JumpTest, MovingJumpAdmitsWithoutBrakingAndHoldsLandingKfVelocity)
+{
+  s.x[V] = 2.0;
+  cmd.velocity = 2.0;
+  cmd.request = true;
+  tick(41);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+  EXPECT_NEAR(out.v_ref, 2.0, 1e-12);
+
+  s.length.setConstant(0.255);
+  tick();
+  contact(ContactState::AIRBORNE);
+  tick(14);
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+
+  // During landing v_hold (0.08 s), v_ref tracks current KF speed v without braking spike.
+  s.length.setConstant(0.14);
+  s.x[V] = 2.6;
+  contact(ContactState::CONTACT);
+  tick(40);
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_NEAR(out.v_ref, 2.6, 1e-12);
+
+  // After landing_v_hold (0.08) + landing_v_blend (0.25) = 0.33 s, v_ref blends back to cmd.velocity.
+  tick(320);
+  EXPECT_NEAR(out.v_ref, 2.0, 1e-12);
+}
+
+TEST_F(JumpTest, PreloadTimeoutAndDriveConeExitCancelSafelyWithoutLaterJump)
+{
+  // Large leg tilt stays in PRELOAD until 0.80 s timeout, then cancels safely to LANDING and settles in 0.25 s.
+  s.x[THETA_L] = s.x[THETA_R] = -0.20;
+  cmd.request = true;
+  tick(800);
+  ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_FALSE(out.was_air);
+  EXPECT_FALSE(out.landing_active);
+  s.x[THETA_L] = s.x[THETA_R] = 0.0;
+  tick(50);
+  EXPECT_NE(out.phase, JumpPhase::DRIVE);
+  tick(201);
+  EXPECT_EQ(out.phase, JumpPhase::IDLE);
+
+  // Reset and verify DRIVE cone_exit_angle aborts safely to LANDING without takeoff.
+  fsm.reset(false);
+  s.x[THETA_L] = s.x[THETA_R] = 0.0;
+  enterDrive();
+  s.x[THETA_L] = p.cone_exit_angle + 0.01;
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_FALSE(out.was_air);
+}
+
+TEST_F(JumpTest, PreloadToDriveSymmetrizesTpAndDriveSyncsAsymmetricLegs)
+{
+  cmd.request = true;
+  lqr_u << 0.0, 0.0, 4.0, -4.0;
+  tick(40);
+  ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+
+  // Transition tick PRELOAD -> DRIVE: prev_tp_ symmetrizes to 0 so no asymmetric bias persists;
+  // on tick 1 slew clamps both sides equally, then over 12 ms symmetric [+sync, -sync] separates them
+  // around drive_body = 28*(0 - 0.08) + 3.5*(0 - 0.35) = -3.465 N·m.
+  lqr_u.setZero();
+  s.x[THETA_L] = 0.0;
+  s.x[THETA_R] = 0.05;
+  cmd.time += s.dt;
+  s.contact.sample_time = cmd.time - s.dt;
+  out = fsm.stepPhase(s, cmd);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+  const auto first_out = fsm.computeCommand(s, cmd, lqr_u, J, springs);
+  EXPECT_DOUBLE_EQ(first_out.tp[0], first_out.tp[1]);
+
+  auto drive_out = first_out;
+  for (int k = 0; k < 12; ++k)
+  {
+    cmd.time += s.dt;
+    s.contact.sample_time = cmd.time - s.dt;
+    out = fsm.stepPhase(s, cmd);
+    drive_out = fsm.computeCommand(s, cmd, lqr_u, J, springs);
+  }
+  EXPECT_GT(drive_out.tp[0], drive_out.tp[1]);
+  EXPECT_NEAR(0.5 * (drive_out.tp[0] + drive_out.tp[1]), 28.0 * (0.0 - 0.08) + 3.5 * (0.0 - 0.35), 1e-6);
+}
+
+TEST_F(JumpTest, AirborneUnloadWheelZeroAndZeroRollAndPitchCompensated)
+{
+  s.roll = 0.05;
+  s.roll_rate = 0.2;
+  cmd.roll_force = -90.0;
+  enterDrive();
+  s.length.setConstant(0.255);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  EXPECT_FALSE(out.was_air);
+
+  // During initial 14 ms unload in AIRBORNE: Tw is smoothly unloaded toward 0.
+  lqr_u << 2.0, -2.0, 0.0, 0.0;
+  cmd.roll_force = 0.0;
+  tick(7);
+  auto rel_out = fsm.computeCommand(s, cmd, lqr_u, J, springs);
+  EXPECT_LT(std::abs(rel_out.tw[0]), 2.0);
+  EXPECT_GT(std::abs(rel_out.tw[0]), 0.1);
+
+  contact(ContactState::AIRBORNE);
+  tick(8);
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  EXPECT_TRUE(out.was_air);
+
+  // Confirmed airborne: exact Tw = 0 and symmetric left/right F regardless of nonzero roll_force.
+  s.length.setConstant(0.14);
+  cmd.roll_force = -100.0;
+  const auto air_out = fsm.computeCommand(s, cmd, lqr_u, J, springs);
+  EXPECT_DOUBLE_EQ(air_out.tw[0], 0.0);
+  EXPECT_DOUBLE_EQ(air_out.tw[1], 0.0);
+  EXPECT_NEAR(air_out.motor_force[0], air_out.motor_force[1], 1e-10);
+}
+
+TEST_F(JumpTest, AllocateLegEnforcesPhysicalDerateAndContinuousTpScaling)
+{
+  // At 10.46 rad/s, physical motor envelope is 24 Nm while preserving Tp before F.
+  const Eigen::Vector2d high_dq(10.46, 10.46);
+  const auto capped = JumpStateMachine::allocateLeg(J[0], 30.0, 400.0, 4.0, high_dq);
+  EXPECT_LE(std::abs(capped.tau[0]), 24.0 + 1e-9);
+  EXPECT_LE(std::abs(capped.tau[1]), 24.0 + 1e-9);
+
+  // Oversized desired Tp (130 Nm -> 32.5 Nm > 24 Nm cap) uses continuous closed-form scaling without quantization.
+  const auto scaled = JumpStateMachine::allocateLeg(J[0], 30.0, 135.0, 130.0, high_dq);
+  EXPECT_NEAR(scaled.tp, 96.0, 1e-9);
+  EXPECT_LE(scaled.tau.cwiseAbs().maxCoeff(), 24.0 + 1e-9);
+
+  // Extreme opposite speeds (+/-100 rad/s) always produce finite bounded torques.
+  for (double v : { -100.0, -25.0, 25.0, 100.0 })
+  {
+    const Eigen::Vector2d opp(v, -v);
+    const auto extreme = JumpStateMachine::allocateLeg(J[0], 30.0, 350.0, 3.0, opp);
+    EXPECT_TRUE(extreme.tau.allFinite());
+    EXPECT_TRUE(std::isfinite(extreme.motor_force));
+    EXPECT_TRUE(std::isfinite(extreme.tp));
+    EXPECT_LE(extreme.tau.cwiseAbs().maxCoeff(), JumpParams::kMotorTorqueHighSpeed + 1e-9);
+  }
+}
+
+TEST_F(JumpTest, TimeBasedAirborneTuckAndExtendIsSmoothAndImuDriftFree)
+{
+  auto runAirProfile = [&](double acc_z) {
+    JumpStateMachine local_fsm(p);
+    ChassisState st = s;
+    st.linear_acc.z = acc_z;
+    JumpStateMachine::Command c = cmd;
+    c.request = true;
+    auto stepOne = [&]() {
+      c.time += st.dt;
+      st.contact.sample_time = c.time - st.dt;
+      const auto dec = local_fsm.stepPhase(st, c);
+      return std::make_pair(dec, local_fsm.computeCommand(st, c, lqr_u, J, springs));
+    };
+    for (int i = 0; i < 41; ++i)
+      stepOne();
+    st.length.setConstant(0.255);
+    stepOne();
+    for (auto& leg : st.contact.legs)
+    {
+      leg.state = ContactState::AIRBORNE;
+      leg.airborne_candidate = true;
+      leg.contact_candidate = false;
+    }
+    for (int i = 0; i < 14; ++i)
+      stepOne();
+    // After tuck (0.13 s) completes and before extend begins (0.135 s), Lref reaches tuck_length;
+    // after extend window (0.135 + 0.17 = 0.305 s), Lref reaches air_extend.
+    double lref_tuck = 0.0, lref_extend = 0.0;
+    for (int i = 0; i < 120; ++i)
+    {
+      const auto res = stepOne();
+      if (i == 119)
+        lref_tuck = res.second.length_ref.mean();
+    }
+    for (int i = 0; i < 200; ++i)
+    {
+      const auto res = stepOne();
+      if (i == 199)
+        lref_extend = res.second.length_ref.mean();
+    }
+    return std::make_pair(lref_tuck, lref_extend);
+  };
+
+  const auto nominal = runAirProfile(9.81);
+  const auto drifted = runAirProfile(0.0);
+  EXPECT_NEAR(nominal.first, p.tuck_length, 1e-6);
+  EXPECT_NEAR(nominal.second, p.air_extend, 1e-6);
+  EXPECT_DOUBLE_EQ(nominal.first, drifted.first);
+  EXPECT_DOUBLE_EQ(nominal.second, drifted.second);
+}
+
+TEST_F(JumpTest, LandingCompletesSmoothlyToIdleWithMaxTimeoutFallback)
+{
+  enterAirborne();
+  s.length.setConstant(0.14);
+  contact(ContactState::CONTACT);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+
+  // Even with continuous speed error > 0.30 m/s, LANDING finishes smoothly at kLandingHold + shrink_time (0.60 s).
+  s.x[V] = 1.0;
+  cmd.velocity = 0.0;
+  tick(599);
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::IDLE);
+  EXPECT_TRUE(out.returned_idle);
+
+  // Even if contact never confirms, LANDING exits at kLandingMaxTimeout (1.0 s).
+  fsm.reset(false);
+  s.x[V] = 0.0;
+  cmd.time += p.cooldown + 0.1;
+  enterAirborne();
+  tick(1000);  // kFlightTimeout -> LANDING
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+  tick(999);
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::IDLE);
+  EXPECT_TRUE(out.returned_idle);
+}
+
+TEST_F(JumpTest, InvalidSlimParametersRejected)
+{
+  JumpParams bad = p;
+  bad.tuck_length = 0.09;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_extend_start = 0.0;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_extend_time = 0.0;
+  EXPECT_FALSE(bad.valid());
+}
+
+VelocityKalmanFilter::Input velocityInput()
+{
+  VelocityKalmanFilter::Input x;
+  x.rotation_world_base.setIdentity();
+  x.yaw = x.yaw_rate = 0.;
+  x.specific_force_base << 0., 0., 9.81;
+  x.angular_velocity_base.setZero();
+  x.imu_position_base.setZero();
+  x.wheel_midpoint_base.setZero();
+  x.wheel_midpoint_rate_base.setZero();
+  x.kinematic_velocity = .1;
+  x.dt = .001;
+  return x;
+}
+
+TEST(VelocitySelectionTest, AirSpinningWheelsCannotInitializeAbsoluteVelocity)
+{
+  VelocityKalmanFilter kf;
+  auto x = velocityInput();
+  VelocityKalmanFilter::Output out;
+  x.use_velocity = false;
+  x.kinematic_velocity = 50.;
+  for (int i = 0; i < 50; ++i)
+    kf.update(x, out);
+  EXPECT_FALSE(out.valid);
+  EXPECT_DOUBLE_EQ(out.velocity, 0.);
+}
+
+TEST(VelocitySelectionTest, FlightUsesAccelerationScalarUpdateWithoutWheelPull)
+{
+  VelocityKalmanFilter kf;
+  auto x = velocityInput();
+  VelocityKalmanFilter::Output out;
+  kf.update(x, out);
+  ASSERT_TRUE(out.valid);
+  x.use_velocity = false;
+  x.kinematic_velocity = 50.;
+  x.specific_force_base.x() = 1.;
+  for (int i = 0; i < 100; ++i)
+    kf.update(x, out);
+  EXPECT_TRUE(out.valid);
+  EXPECT_GT(out.velocity, .17);
+  EXPECT_LT(out.velocity, .22);
+}
+
+TEST(VelocitySelectionTest, MissingImuHasFinitePredictionValidityAndResetDropsHistory)
+{
+  VelocityKalmanFilter kf;
+  auto x = velocityInput();
+  VelocityKalmanFilter::Output out;
+  kf.update(x, out);
+  x.use_velocity = x.use_acceleration = false;
+  for (int i = 0; i < 20; ++i)
+    kf.update(x, out);
+  EXPECT_TRUE(out.valid);
+  for (int i = 0; i < 60; ++i)
+    kf.update(x, out);
+  EXPECT_FALSE(out.valid);
+  kf.reset();
+  kf.update(x, out);
+  EXPECT_FALSE(out.valid);
+  EXPECT_DOUBLE_EQ(out.velocity, 0.);
+}
+}  // namespace
+
+int main(int argc, char** argv)
+{
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

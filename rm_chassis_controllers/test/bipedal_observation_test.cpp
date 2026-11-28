@@ -6,6 +6,60 @@
 
 namespace rm_chassis_controllers
 {
+namespace
+{
+LegSpd unfilteredLegSpeed(VMC& vmc, double hip_rate, double knee_rate)
+{
+  double force_column[2], torque_column[2];
+  vmc.leg_conv(1., 0., force_column);
+  vmc.leg_conv(0., 1., torque_column);
+  return {force_column[0] * hip_rate + force_column[1] * knee_rate,
+          torque_column[0] * hip_rate + torque_column[1] * knee_rate};
+}
+}  // namespace
+
+TEST(VmcSpeedFilterTest, EachInstanceSeedsFromItsOwnFirstSample)
+{
+  VMC left(.21, .248), right(.21, .248);
+  left.calc_jacobian(2.7, M_PI - 2.7);
+  right.calc_jacobian(2.5, M_PI - 2.5);
+  const auto left_raw = unfilteredLegSpeed(left, 1.2, -.4);
+  const auto right_raw = unfilteredLegSpeed(right, -.8, .7);
+  left.leg_spd(1.2, -.4);
+  right.leg_spd(-.8, .7);
+  EXPECT_NEAR(left.getSpd().dL0, left_raw.dL0, 1e-12);
+  EXPECT_NEAR(left.getSpd().dTheta, left_raw.dTheta, 1e-12);
+  EXPECT_NEAR(right.getSpd().dL0, right_raw.dL0, 1e-12);
+  EXPECT_NEAR(right.getSpd().dTheta, right_raw.dTheta, 1e-12);
+}
+
+TEST(VmcSpeedFilterTest, InterleavedCallsPreserveEachLegFilterHistory)
+{
+  VMC left(.21, .248), right(.21, .248);
+  left.calc_jacobian(2.7, M_PI - 2.7);
+  right.calc_jacobian(2.5, M_PI - 2.5);
+  LegSpd left_expected = unfilteredLegSpeed(left, 1.2, -.4);
+  LegSpd right_expected = unfilteredLegSpeed(right, -.8, .7);
+  left.leg_spd(1.2, -.4);
+  right.leg_spd(-.8, .7);
+  const double samples[][4] = {{-.3, .5, 1., -.2}, {.9, .1, -.5, -.7}};
+  for (const auto& sample : samples)
+  {
+    const auto left_raw = unfilteredLegSpeed(left, sample[0], sample[1]);
+    const auto right_raw = unfilteredLegSpeed(right, sample[2], sample[3]);
+    left_expected = {.4 * left_raw.dL0 + .6 * left_expected.dL0,
+                     .4 * left_raw.dTheta + .6 * left_expected.dTheta};
+    right_expected = {.4 * right_raw.dL0 + .6 * right_expected.dL0,
+                      .4 * right_raw.dTheta + .6 * right_expected.dTheta};
+    left.leg_spd(sample[0], sample[1]);
+    right.leg_spd(sample[2], sample[3]);
+    EXPECT_NEAR(left.getSpd().dL0, left_expected.dL0, 1e-12);
+    EXPECT_NEAR(left.getSpd().dTheta, left_expected.dTheta, 1e-12);
+    EXPECT_NEAR(right.getSpd().dL0, right_expected.dL0, 1e-12);
+    EXPECT_NEAR(right.getSpd().dTheta, right_expected.dTheta, 1e-12);
+  }
+}
+
 // Exercise production methods with in-memory handles and a private rostest master.
 // No RobotHW, simulation, or bus is involved. Status tests use only private ROS topics.
 class BipedalObservationTest : public ::testing::Test
@@ -71,10 +125,10 @@ protected:
     controller_.legCmd_ = .15;
     controller_.balance_mode_ = NORMAL;
     controller_.complete_stand_ = true;
-    controller_.velocity_kf_.configure(VelocityKalmanFilter::Params{});
+    controller_.action_params_.jump.enabled = true;
+    ASSERT_TRUE(configureInstallation());
     stageGain(config.coeffs, config.q, config.r);
-    normal_.reset(new Normal(&controller_, controller_.joint_handles_, {&leg_l_, &leg_r_},
-                             nullptr, nullptr, &roll_, nullptr, {&theta_l_, &theta_r_}));
+    normal_.reset(new Normal(&controller_, controller_.joint_handles_, {&leg_l_, &leg_r_}, &roll_));
     state().linear_acc.z = 9.81;
     prepareCycle();
   }
@@ -82,11 +136,55 @@ protected:
   ChassisState &state() { return controller_.chassis_state_; }
   NormalFeedback &feedback() { return controller_.normal_feedback_; }
   Config &config() { return controller_.lqr_config_; }
+  JumpParams& jumpParams() { return controller_.action_params_.jump; }
+  bool configureContactObservation()
+  {
+    ros::NodeHandle nh("~contact_installation");
+    ros::NodeHandle contact(nh, "contact_estimator");
+    contact.setParam("effective_inertia_mass", std::vector<double>{1., 1.});
+    contact.setParam("link_gravity_mass", std::vector<double>{0., 0.});
+    const std::pair<const char*, double> params[] = {
+      {"length_min", .09}, {"length_max", .35}, {"min_jacobian_rcond", .001},
+      {"filter_tau", .004}, {"warmup_time", .012}, {"max_sample_gap", .005},
+      {"alignment_tolerance", 25e-6}, {"airborne_force", 15.}, {"contact_force", 30.},
+      {"airborne_dwell", .01}, {"contact_dwell", .01}, {"effort_delay", .001}, {"acceleration_delay", .001}
+    };
+    for (const auto& parameter : params)
+      contact.setParam(parameter.first, parameter.second);
+    return controller_.setupContactEstimator(nh);
+  }
+  void contactObservation(double time)
+  {
+    controller_.updateEstimation();
+    controller_.updateChassisState();
+    controller_.updateContactEstimation(ros::Time(time));
+  }
+  bool configureInstallation(const std::string& imu_chain = R"(
+      <link name="test_imu_frame"/>
+      <joint name="imu_joint" type="fixed">
+        <parent link="base_link"/><child link="test_imu_frame"/>
+      </joint>)")
+  {
+    const std::string description = R"(<robot name="observation_test">
+      <link name="base_link"/><link name="left_hip"/><link name="right_hip"/>
+      <joint name="left_hip_joint" type="fixed">
+        <parent link="base_link"/><child link="left_hip"/>
+      </joint>
+      <joint name="right_hip_joint" type="fixed">
+        <parent link="base_link"/><child link="right_hip"/>
+      </joint>)" + imu_chain + "</robot>";
+    ros::param::set("robot_description", description);
+    ros::NodeHandle nh("~installation");
+    return controller_.setupVelocityEstimator(nh);
+  }
+  void estimate() { controller_.updateEstimation(); }
+  Eigen::Vector3d imuPosition() const { return controller_.imu_position_base_; }
   void legCommand(double length) { controller_.legCmd_ = length; }
   double observation_time_{0.};
   void observe(double time, double dt = .001)
   {
     observation_time_ = time;
+    seedContact(time);
     state().dt = dt;
     for (int side = 0; side < 2; ++side)
       state().length[side] = controller_.leg_state_[side].vmc->getPos().L0;
@@ -94,10 +192,21 @@ protected:
                               state().angular_vel.z * std::sin(state().roll);
     controller_.observe(pitch_rate, Eigen::Vector2d::Zero());
   }
+  void seedContact(double time)
+  {
+    state().contact.sample_time = time - .001;
+    for (auto& leg : state().contact.legs)
+    {
+      leg.valid = true;
+      leg.state = ContactState::CONTACT;
+      leg.contact_candidate = true;
+      leg.airborne_candidate = false;
+    }
+  }
   void baseMode(int mode) { controller_.state_ = mode; }
   void velocityCommand(double velocity) { controller_.vel_cmd_.x = velocity; }
   void integrate() { controller_.integrateVelocity(); }
-  void ground() { controller_.updateGroundVelocity(); }
+  void ground() { controller_.updateNormalVelocity(observation_time_); controller_.integrateVelocity(); }
   void stageGain(const Eigen::Matrix<double, 10, 40> &coeffs, const State10 &q, const Input4 &r)
   {
     GainUpdate update;
@@ -108,7 +217,25 @@ protected:
   }
   void execute() { normal_->execute(ros::Time(observation_time_), ros::Duration(state().dt)); }
   void reenter() { controller_.setStateChange(false); }
-  void jump() { controller_.setJumpCmd(true); }
+  void jump(bool active = true) { controller_.jumpCmd_ = active; }
+  bool jumpCmd() const { return controller_.jumpCmd_; }
+  void jumpLengths(double left, double right)
+  {
+    const double lengths[] = {left, right};
+    for (int side = 0; side < 2; ++side)
+    {
+      auto& vmc = *controller_.getLegState(static_cast<Side>(side)).vmc;
+      // Symmetric zero-angle posture of the fixture's five-bar linkage (l5 = 0).
+      const double a = vmc.getL1(), b = vmc.getL2(), length = lengths[side];
+      const double hip = M_PI - std::asin((length * length + a * a - b * b) / (2. * a * length));
+      positions_[2 * side] = hip - M_PI;
+      positions_[2 * side + 1] = M_PI - hip;
+      vmc.calc_jacobian(hip, M_PI - hip);
+      vmc.leg_pos(hip, M_PI - hip);
+      vmc.leg_spd(0., 0.);
+      ASSERT_NEAR(vmc.getPos().L0, length, 1e-12);
+    }
+  }
   void overturn() { controller_.overturn_ = true; }
   void prepareCycle()
   {
@@ -125,8 +252,9 @@ protected:
     controller_.unstick_pub_ = nh.advertise<std_msgs::Bool>("unstick", 1);
     controller_.state_ = rm_msgs::ChassisCmd::FOLLOW;
   }
-  void missingTfCycle()
+  void cycle()
   {
+    seedContact(10.);
     controller_.last_status_time_ = 10.; // Compatibility publishers are prepared only by status tests.
     controller_.moveJoint(ros::Time(10.), ros::Duration(.001));
   }
@@ -200,11 +328,154 @@ protected:
   }
 };
 
+TEST_F(BipedalObservationTest, StopStartReseedsBothVmcSpeedFiltersFromNewMeasurements)
+{
+  auto& left = *controller_.getLegState(LEFT).vmc;
+  auto& right = *controller_.getLegState(RIGHT).vmc;
+  velocities_[0] = 1.2;
+  velocities_[1] = -.4;
+  velocities_[2] = -.8;
+  velocities_[3] = .7;
+  estimate();
+  controller_.stopping(ros::Time(10.));
+  controller_.starting(ros::Time(20.));
+  positions_[0] = 2.5 - M_PI;
+  positions_[1] = M_PI - 2.5;
+  velocities_[0] = -.3;
+  velocities_[1] = .5;
+  velocities_[2] = 1.;
+  velocities_[3] = -.2;
+  estimate();
+  const auto left_raw = unfilteredLegSpeed(left, velocities_[0], velocities_[1]);
+  const auto right_raw = unfilteredLegSpeed(right, velocities_[2], velocities_[3]);
+  EXPECT_NEAR(left.getSpd().dL0, left_raw.dL0, 1e-12);
+  EXPECT_NEAR(left.getSpd().dTheta, left_raw.dTheta, 1e-12);
+  EXPECT_NEAR(right.getSpd().dL0, right_raw.dL0, 1e-12);
+  EXPECT_NEAR(right.getSpd().dTheta, right_raw.dTheta, 1e-12);
+}
+
+TEST_F(BipedalObservationTest, FixedImuChainMatchesTfAndKeepsFreshMeasurementsWithoutTf)
+{
+  ASSERT_TRUE(configureInstallation(R"(
+      <link name="imu_mount"/><link name="test_imu_frame"/>
+      <joint name="mount_joint" type="fixed">
+        <parent link="base_link"/><child link="imu_mount"/>
+        <origin xyz=".1 .02 -.08" rpy=".2 -.1 .3"/>
+      </joint>
+      <joint name="imu_joint" type="fixed">
+        <parent link="imu_mount"/><child link="test_imu_frame"/>
+        <origin xyz=".03 -.04 .01" rpy="-.15 .25 .1"/>
+      </joint>)"));
+  auto rotation = [](double roll, double pitch, double yaw) {
+    return (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+            Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+            Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
+  };
+  const Eigen::Matrix3d first = rotation(.2, -.1, .3), second = rotation(-.15, .25, .1);
+  for (int side = 0; side < 2; ++side)
+  {
+    geometry_msgs::TransformStamped transform;
+    transform.header.frame_id = side == 0 ? "base_link" : "imu_mount";
+    transform.child_frame_id = side == 0 ? "imu_mount" : "test_imu_frame";
+    const Eigen::Quaterniond q(side == 0 ? first : second);
+    transform.transform.rotation.x = q.x();
+    transform.transform.rotation.y = q.y();
+    transform.transform.rotation.z = q.z();
+    transform.transform.rotation.w = q.w();
+    transform.transform.translation.x = side == 0 ? .1 : .03;
+    transform.transform.translation.y = side == 0 ? .02 : -.04;
+    transform.transform.translation.z = side == 0 ? -.08 : .01;
+    ASSERT_TRUE(transforms_.setTransform(transform, "test", true));
+  }
+  const auto old_mounting = transforms_.lookupTransform("base_link", "test_imu_frame", ros::Time(0));
+  const auto& q = old_mounting.transform.rotation;
+  const Eigen::Matrix3d base_imu = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
+  const auto& p = old_mounting.transform.translation;
+  EXPECT_TRUE(imuPosition().isApprox(Eigen::Vector3d(p.x, p.y, p.z), 1e-12));
+  transforms_.clear();
+  const Eigen::Vector3d angular(.3, -.2, .4), specific_force(.2, -.4, 9.7);
+  const Eigen::Vector3d gyro_imu = base_imu.transpose() * angular;
+  const Eigen::Vector3d force_imu = base_imu.transpose() * specific_force;
+  for (int i = 0; i < 3; ++i)
+  {
+    gyro_[i] = gyro_imu[i];
+    acceleration_[i] = force_imu[i];
+  }
+  for (double yaw : {.6, -.4})
+  {
+    const Eigen::Matrix3d world_base = rotation(.27, -.31, yaw);
+    const Eigen::Quaterniond measured(world_base * base_imu);
+    orientation_[0] = measured.x();
+    orientation_[1] = measured.y();
+    orientation_[2] = measured.z();
+    orientation_[3] = measured.w();
+    estimate();
+    EXPECT_NEAR(state().roll, .27, 1e-12);
+    EXPECT_NEAR(state().pitch, -.31, 1e-12);
+    EXPECT_NEAR(state().yaw, yaw, 1e-12);
+    EXPECT_NEAR(state().angular_vel.x, angular.x(), 1e-12);
+    EXPECT_NEAR(state().angular_vel.y, angular.y(), 1e-12);
+    EXPECT_NEAR(state().angular_vel.z, angular.z(), 1e-12);
+    EXPECT_NEAR(state().linear_acc.x, specific_force.x(), 1e-12);
+    EXPECT_NEAR(state().linear_acc.y, specific_force.y(), 1e-12);
+    EXPECT_NEAR(state().linear_acc.z, specific_force.z(), 1e-12);
+    const Eigen::Vector3d gravity = world_base.transpose() * Eigen::Vector3d::UnitZ();
+    EXPECT_NEAR(state().upright_z, world_base(2, 2), 1e-12);
+    EXPECT_NEAR(state().recovery_pitch, std::atan2(-gravity.x(), gravity.z()), 1e-12);
+    EXPECT_NEAR(state().recovery_roll, std::atan2(gravity.y(), std::hypot(gravity.x(), gravity.z())), 1e-12);
+  }
+}
+
+TEST_F(BipedalObservationTest, InvalidImuInstallationIsRejectedDuringInitialization)
+{
+  EXPECT_FALSE(configureInstallation("<link"));
+  EXPECT_FALSE(configureInstallation("")); // A valid URDF without the IMU frame.
+  EXPECT_FALSE(configureInstallation(R"(
+      <link name="test_imu_frame"/>
+      <joint name="imu_joint" type="floating">
+        <parent link="base_link"/><child link="test_imu_frame"/>
+      </joint>)"));
+  EXPECT_FALSE(configureInstallation(R"(
+      <link name="world"/><link name="test_imu_frame"/>
+      <joint name="base_root" type="fixed">
+        <parent link="world"/><child link="base_link"/>
+      </joint>
+      <joint name="imu_joint" type="fixed">
+        <parent link="world"/><child link="test_imu_frame"/>
+      </joint>)"));
+}
+
+TEST_F(BipedalObservationTest, NominalPiPitchImuInstallationPreservesBaseAxesAndGravity)
+{
+  ASSERT_TRUE(configureInstallation(R"(
+      <link name="test_imu_frame"/>
+      <joint name="imu_joint" type="fixed">
+        <parent link="base_link"/><child link="test_imu_frame"/>
+        <origin xyz=".15962 0 -.099125" rpy="0 3.141592653589793 0"/>
+      </joint>)"));
+  orientation_[1] = 1.;
+  orientation_[3] = 0.;
+  gyro_[0] = -.3;
+  gyro_[1] = .2;
+  gyro_[2] = -.4;
+  acceleration_[2] = -9.81;
+  estimate();
+  EXPECT_TRUE(imuPosition().isApprox(Eigen::Vector3d(.15962, 0., -.099125), 1e-12));
+  EXPECT_NEAR(state().roll, 0., 1e-12);
+  EXPECT_NEAR(state().pitch, 0., 1e-12);
+  EXPECT_NEAR(state().yaw, 0., 1e-12);
+  EXPECT_NEAR(state().angular_vel.x, .3, 1e-12);
+  EXPECT_NEAR(state().angular_vel.y, .2, 1e-12);
+  EXPECT_NEAR(state().angular_vel.z, .4, 1e-12);
+  EXPECT_NEAR(state().linear_acc.z, 9.81, 1e-12);
+  EXPECT_NEAR(state().upright_z, 1., 1e-12);
+}
+
 TEST_F(BipedalObservationTest, StatusReconstructsFullStateReferenceAndErrorWithPitchSigns)
 {
   static_assert(ros::message_traits::HasHeader<rm_msgs::LeggedChassisStatus>::value, "ROS tools need a leading header");
   static_assert(ros::message_traits::HasHeader<rm_msgs::LeggedLQRStatus>::value, "ROS tools need a leading header");
-  missingTfCycle(); // Count a real moveJoint call using in-memory IMU/TF handles.
+  cycle(); // Count a real moveJoint call using in-memory IMU/TF handles.
   state().x << 1.2, -.3, 7.4, -.8, .11, -.12, .13, -.14, .15, -.16;
   state().length << .18, .23;
   state().roll = -.07;
@@ -272,13 +543,13 @@ TEST_F(BipedalObservationTest, StatusDistinguishesFallbackReferenceFromInactiveO
 TEST_F(BipedalObservationTest, StatusCycleCountsCallsAndSurvivesStopStart)
 {
   EXPECT_EQ(cycleSeq(), 0u);
-  missingTfCycle();
-  missingTfCycle(); // Same ROS time and no published status, still a new control cycle.
+  cycle();
+  cycle(); // Same ROS time and no published status, still a new control cycle.
   EXPECT_EQ(cycleSeq(), 2u);
   controller_.stopping(ros::Time(11.));
   restart();
   EXPECT_EQ(cycleSeq(), 2u);
-  missingTfCycle(); // ROS label 10 is now older than starting's label 20.
+  cycle(); // ROS label 10 is now older than starting's label 20.
   EXPECT_EQ(cycleSeq(), 3u);
 }
 
@@ -434,33 +705,60 @@ TEST_F(BipedalObservationTest, ForwardRosJumpIsNotIntegratedAsElapsedTime)
   EXPECT_NEAR(state().x[S], .00032, 1e-12);
 }
 
-TEST_F(BipedalObservationTest, MissingTransformStillIntegratesTheCurrentCycle)
+TEST_F(BipedalObservationTest, CachedImuInstallationStillIntegratesTheCurrentCycle)
 {
   velocities_[4] = velocities_[5] = 2.;
   observe(10.);
-  missingTfCycle(); // Enter Normal through the real mode manager before accumulating S.
+  cycle(); // Enter Normal through the real mode manager before accumulating S.
   observe(10.001);
   integrate();
   const double saved_s = state().x[S];
-  missingTfCycle(); // The outer cycle continues through state calculation and Normal.
+  cycle(); // Estimation and Normal continue with the installation cached at init.
   EXPECT_NEAR(state().x[S], saved_s + .00016, 1e-12);
   observe(30.);
   integrate();
   EXPECT_NEAR(state().x[S], saved_s + .00032, 1e-12);
 }
 
-TEST_F(BipedalObservationTest, MissingTransformDoesNotReseedVelocityFilter)
+TEST_F(BipedalObservationTest, CachedImuInstallationDoesNotReseedVelocityFilter)
 {
+  cycle(); // Complete Normal entry before testing uninterrupted in-mode history.
   observe(10.);
   ground();
   velocities_[4] = velocities_[5] = 10.;
   observe(10.001);
   ground();
-  missingTfCycle();
+  cycle();
   observe(30.);
   ground();
   EXPECT_GT(state().x[V], 0.);
   EXPECT_LT(state().x[V], .8);
+}
+
+TEST_F(BipedalObservationTest, PostureRoutingRetainsSitDownPriorityAndShortLegProtection)
+{
+  const struct Sample
+  {
+    double length, left_angle, right_angle, pitch, roll;
+    int mode;
+  } samples[] = {{.15, 1.01, 0., 0., 0., SIT_DOWN}, {.15, 0., -1.01, 0., 0., SIT_DOWN},
+                 {.15, 0., 0., .5, 0., PROTECT}, {.15, 0., 0., .7, 0., SIT_DOWN},
+                 {.15, 0., 0., 0., .5, PROTECT}, {.15, 0., 0., 0., .9, SIT_DOWN},
+                 {.24, 0., 0., .5, .5, NORMAL}};
+  for (const auto& sample : samples)
+  {
+    controller_.setMode(NORMAL);
+    controller_.setCompleteStand(true);
+    controller_.setStateChange(false);
+    legCommand(sample.length);
+    observe(10.);
+    state().x[THETA_L] = sample.left_angle;
+    state().x[THETA_R] = sample.right_angle;
+    state().x[BODY_PITCH] = sample.pitch;
+    state().roll = sample.roll;
+    execute();
+    EXPECT_EQ(controller_.getBalanceMode(), sample.mode);
+  }
 }
 
 TEST_F(BipedalObservationTest, NormalPostureExitsClearPositionIntegral)
@@ -478,57 +776,177 @@ TEST_F(BipedalObservationTest, NormalPostureExitsClearPositionIntegral)
   }
 }
 
-TEST_F(BipedalObservationTest, JumpIntegratesKinematicVelocityOnce)
+TEST_F(BipedalObservationTest, JumpUsesOneVelocityUpdateAndPositionIntegralMatchesMotionState)
 {
-  velocities_[4] = velocities_[5] = 2.;
-  jump();
-  observe(10.);
-  execute();
-  EXPECT_FALSE(feedback().active);
-  EXPECT_NEAR(state().x[S], .00016, 1e-12);
-}
-
-TEST_F(BipedalObservationTest, ObservationDoesNotRejectNonfiniteWheelFeedback)
-{
-  velocities_[4] = std::numeric_limits<double>::quiet_NaN();
-  observe(10.);
-  EXPECT_TRUE(std::isnan(state().x[V]));
-}
-
-TEST_F(BipedalObservationTest, MissingImuTransformContinuesNormalAndOverwritesTemporaryZeroCommands)
-{
-  velocities_[4] = velocities_[5] = 2.;
-  for (double &command : commands_)
-    command = 12.;
-  missingTfCycle();
+  // Stationary PRELOAD integrates S normally.
+  jumpLengths(.12, .12);
+  velocities_[4] = velocities_[5] = 1.;
+  observe(10.); execute();
+  jump(); observe(10.001); execute();
+  ASSERT_TRUE(normal_->jumpDecision().active);
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  EXPECT_NEAR(state().x[S], .00008, 1e-12);
   EXPECT_TRUE(feedback().active);
-  EXPECT_EQ(controller_.getBalanceMode(), NORMAL);
-  EXPECT_NE(commands_[0], 0.);
-  EXPECT_NEAR(commands_[4], -.16, 1e-12);
+  EXPECT_TRUE(controller_.getCompleteStand());
+
+  // Moving PRELOAD keeps S at 0 and tracks forward velocity without braking to 0.
+  velocityCommand(1.5);
+  velocities_[4] = velocities_[5] = 18.75; // 1.5 m/s at Rw = 0.08
+  observe(10.002); execute();
   EXPECT_DOUBLE_EQ(state().x[S], 0.);
-  missingTfCycle();
-  EXPECT_TRUE(feedback().active);
-  EXPECT_NEAR(state().x[S], .00016, 1e-12);
+  EXPECT_NEAR(normal_->jumpDecision().v_ref, 1.5, 1e-12);
 }
 
-TEST_F(BipedalObservationTest, NonfiniteVelocityPropagatesWithoutFilterResetOrOutputZeroing)
+TEST_F(BipedalObservationTest, RecoveryInterruptsJumpAndHeldLevelDoesNotReplayOnReentry)
 {
-  observe(10.);
-  execute();
-  ASSERT_TRUE(feedback().active);
-  velocities_[4] = std::numeric_limits<double>::quiet_NaN();
-  observe(10.001);
-  execute();
+  jumpLengths(.12, .12); observe(10.); execute();
+  jump(); observe(10.001); execute(); ASSERT_TRUE(normal_->jumpDecision().active);
+  overturn(); observe(10.002); execute();
+  EXPECT_EQ(controller_.getBalanceMode(), RECOVER);
+  EXPECT_TRUE(jumpCmd()); // Raw input level is not rewritten by the FSM.
+  EXPECT_FALSE(controller_.getStateChange());
+  for (double command : commands_) EXPECT_DOUBLE_EQ(command, 0.);
+  controller_.clearRecoveryFlag(); controller_.setMode(NORMAL);
+  observe(10.003); execute();
+  EXPECT_FALSE(normal_->jumpDecision().active);
   EXPECT_TRUE(feedback().active);
-  EXPECT_TRUE(std::isnan(state().x[V]));
-  EXPECT_DOUBLE_EQ(state().x[S], 0.); // The low-speed integration condition is false.
-  EXPECT_TRUE(std::isnan(commands_[4]));
-  velocities_[4] = 0.;
-  observe(10.002);
+}
+
+TEST_F(BipedalObservationTest, AirborneZerosWheelsIgnoresSpinningWheelsAndExitsOnBadLength)
+{
+  jumpLengths(.12, .12); observe(10.); execute();
+  jump();
+  for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
+
+  // Trigger DRIVE -> AIRBORNE (unconfirmed unload) while spinning wheels fast.
+  jumpLengths(.26, .26);
+  observe(10.046); execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+  EXPECT_FALSE(normal_->jumpDecision().was_air);
+
+  velocities_[4] = velocities_[5] = 100.;
+  for (int k = 47; k <= 62; ++k)
+  {
+    observe(10. + k * .001);
+    for (auto& leg : state().contact.legs)
+    { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = true; leg.contact_candidate = false; }
+    execute();
+  }
+  EXPECT_LT(std::abs(state().x[V]), .1);
+  EXPECT_DOUBLE_EQ(state().x[S], 0.);
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+  EXPECT_DOUBLE_EQ(commands_[4], 0.);
+  EXPECT_DOUBLE_EQ(commands_[5], 0.);
+
+  // Unconfirmed candidate cannot prematurely trigger LANDING.
+  observe(10.063);
+  for (auto& leg : state().contact.legs)
+  { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = false; leg.contact_candidate = true; }
   execute();
-  EXPECT_TRUE(feedback().active);
-  EXPECT_TRUE(std::isnan(state().x[V])); // The KF no longer resets on a nonfinite sample.
-  EXPECT_TRUE(std::isnan(commands_[4]));
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+  EXPECT_TRUE(controller_.getCompleteStand());
+}
+
+TEST_F(BipedalObservationTest, DriveRespectsJointBudgetAndPhysicalSpeedDeratingCap)
+{
+  jumpLengths(.12, .12); observe(10.); execute(); jump();
+  for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
+  for (int joint = 0; joint < 4; ++joint)
+    EXPECT_LE(std::abs(commands_[joint]), JumpParams::kJointTorqueBudget + 1e-9);
+
+  // At high leg speed (10.46 rad/s), physical cap drops to 24 Nm even under extreme K10 swing demand.
+  config().coeffs(2, 4 * BODY_PITCH) = -2000.;
+  config().coeffs(3, 4 * BODY_PITCH) = -2000.;
+  state().pitch = .1;
+  velocities_[0] = velocities_[1] = velocities_[2] = velocities_[3] = 10.46;
+  observe(10.046); execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
+  for (int joint = 0; joint < 4; ++joint)
+    EXPECT_LE(std::abs(commands_[joint]), JumpParams::kMotorTorqueHighSpeed + 1e-9);
+}
+
+TEST_F(BipedalObservationTest, AirborneWorldSwingCompensatesBodyPitchWithoutRollKick)
+{
+  jumpLengths(.12, .12); observe(10.); execute(); jump();
+  for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
+  jumpLengths(.26, .26);
+  observe(10.046); execute();
+  for (int k = 47; k <= 62; ++k)
+  {
+    observe(10. + k * .001);
+    for (auto& leg : state().contact.legs)
+    { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = true; leg.contact_candidate = false; }
+    execute();
+  }
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+  EXPECT_DOUBLE_EQ(commands_[4], 0.);
+  EXPECT_DOUBLE_EQ(commands_[5], 0.);
+
+  // Apply nonzero roll in flight: AIRBORNE must apply zero roll correction (symmetric F on both legs).
+  state().roll = 0.08;
+  observe(10.063);
+  for (auto& leg : state().contact.legs)
+  { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = true; leg.contact_candidate = false; }
+  execute();
+  EXPECT_NEAR(feedback().axial_force[0], feedback().axial_force[1], 1e-9);
+}
+
+TEST_F(BipedalObservationTest, PreloadTimeoutCancelsSafelyToStabilizeAndIdles)
+{
+  jumpParams().preload_tilt_wait_max = 0.05;
+  jumpLengths(.15, .15);  // Far from 0.12 tuck_length so READY never fires.
+  observe(10.); execute(); jump();
+  for (int k = 1; k <= 50; ++k) { observe(10. + k * .001); execute(); }
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  observe(10.051); execute();
+  observe(10.052); execute();
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::LANDING);
+  EXPECT_FALSE(normal_->jumpDecision().was_air);
+}
+
+TEST_F(BipedalObservationTest, TapJumpRequestCompletesTakeoffWithoutCanceling)
+{
+  jumpLengths(.12, .12); observe(10.); execute();
+  jump(); observe(10.001); execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  jump(false); // User releases B key immediately.
+  for (int k = 2; k <= 45; ++k) { observe(10. + k * .001); execute(); }
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
+}
+
+TEST_F(BipedalObservationTest, StabilizeToIdleResetsRollAndSeedsIntegralBumplessly)
+{
+  jumpLengths(.12, .12); observe(10.); execute(); jump();
+  for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
+  jumpLengths(.26, .26);
+  observe(10.046); execute();
+  for (int k = 47; k <= 62; ++k)
+  {
+    observe(10. + k * .001);
+    for (auto& leg : state().contact.legs)
+    { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = true; leg.contact_candidate = false; }
+    execute();
+  }
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+
+  // Confirmed landing, then settle in LANDING for 600 ms until IDLE.
+  jumpLengths(.15, .15);
+  state().roll = 0.0;
+  for (int k = 63; k <= 700; ++k)
+  {
+    observe(10. + k * .001);
+    execute();
+    if (!normal_->jumpDecision().active)
+      break;
+  }
+  ASSERT_FALSE(normal_->jumpDecision().active);
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::IDLE);
+  EXPECT_DOUBLE_EQ(rollDerivative(), 0.);
+  double p_err = 0., i_err = 0., d_err = 0.;
+  leg_l_.getCurrentPIDErrors(&p_err, &i_err, &d_err);
+  EXPECT_GT(i_err, 0.);
 }
 
 TEST_F(BipedalObservationTest, SuppliedZeroAndNegativeStepAreNotRejected)
@@ -599,13 +1017,13 @@ TEST_F(BipedalObservationTest, GainChangesAreConsumedByTheNextCycleWithoutRestar
   const State10 changed_q = State10::Constant(3.);
   const Input4 changed_r = Input4::Constant(2.);
   stageGain(changed_coeffs, changed_q, changed_r);
-  missingTfCycle(); // A TF failure also continues to consume the new gain data.
+  cycle(); // The cached installation needs no TF lookup to consume the next gain.
   EXPECT_TRUE(config().coeffs.isApprox(changed_coeffs));
   EXPECT_TRUE(config().q.isApprox(changed_q));
   EXPECT_TRUE(config().r.isApprox(changed_r));
   const auto next_coeffs = (3. * changed_coeffs).eval();
   stageGain(next_coeffs, changed_q, changed_r);
-  missingTfCycle();
+  cycle();
   EXPECT_TRUE(config().coeffs.isApprox(next_coeffs));
 }
 
@@ -788,6 +1206,52 @@ TEST_F(BipedalObservationTest, StopStartPreservesObservationPositionAndHeading)
   EXPECT_NEAR(state().x[YAW], 2 * M_PI + .3, 1e-12);
   EXPECT_NEAR(roll_.getCurrentCmd(), -102.578272755, 1e-9);
   EXPECT_DOUBLE_EQ(rollDerivative(), 0.);
+}
+
+TEST_F(BipedalObservationTest, ContactObservationUsesFeedbackWithoutChangingCommandsOrMode)
+{
+  ASSERT_TRUE(configureContactObservation());
+  for (int side = 0; side < 2; ++side)
+  {
+    auto& vmc = *controller_.getLegState(static_cast<Side>(side)).vmc;
+    double tau[2];
+    vmc.leg_conv(100. - controller_.f_spring_force(vmc.getPos().L0), 0., tau);
+    efforts_[2 * side] = tau[0];
+    efforts_[2 * side + 1] = tau[1];
+  }
+  for (int i = 0; i < 6; ++i)
+    commands_[i] = i + 1.;
+  jump();
+  for (int k = 0; k < 40; ++k)
+    contactObservation(1. + k * .001);
+  for (const auto& side : state().contact.legs)
+  {
+    EXPECT_TRUE(side.valid);
+    EXPECT_EQ(side.state, ContactState::CONTACT);
+    EXPECT_NEAR(side.force, 109.81, 1e-9);
+  }
+  EXPECT_NEAR(state().contact.sample_time, 1.038, 1e-12);
+  EXPECT_EQ(controller_.getBalanceMode(), NORMAL);
+  EXPECT_TRUE(controller_.getCompleteStand());
+  EXPECT_TRUE(jumpCmd());
+  for (int i = 0; i < 6; ++i)
+    EXPECT_DOUBLE_EQ(commands_[i], i + 1.);
+}
+
+TEST_F(BipedalObservationTest, ContactObservationStopStartDiscardsHistory)
+{
+  ASSERT_TRUE(configureContactObservation());
+  for (int k = 0; k < 40; ++k)
+    contactObservation(1. + k * .001);
+  ASSERT_TRUE(state().contact.legs[0].valid);
+  controller_.stopping(ros::Time(2.));
+  EXPECT_FALSE(state().contact.legs[0].valid);
+  EXPECT_EQ(state().contact.legs[0].state, ContactState::UNKNOWN);
+  restart();
+  contactObservation(20.001);
+  contactObservation(20.002);
+  EXPECT_FALSE(state().contact.legs[0].valid);
+  EXPECT_TRUE(std::isnan(state().contact.sample_time));
 }
 
 TEST_F(BipedalObservationTest, EulerRollRateMatchesRotatedBodyGyro)

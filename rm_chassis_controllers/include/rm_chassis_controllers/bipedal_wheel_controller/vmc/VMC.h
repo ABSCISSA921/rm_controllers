@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <Eigen/Core>
 
 namespace rm_chassis_controllers
 {
@@ -53,6 +54,9 @@ public:
    */
   void leg_spd(double dphi1, double dphi4);
 
+  // The next velocity sample seeds this instance's filter history.
+  void resetSpeedFilter();
+
   /**
    * @brief Convert Cartesian forces/torques to joint torques.
    *
@@ -65,17 +69,12 @@ public:
    */
   void leg_conv(double F, double Tp, double T[2]);
 
-  /**
-   * @brief Convert joint torques back to Cartesian/Virtual forces.
-   *
-   * This function performs the inverse mapping of leg_conv, converting the torques
-   * applied at the joints (T1, T2) into the equivalent virtual forces acting on
-   * the leg end-effector in polar coordinates, and updates the internal force state.
-   *
-   * @param T1 Torque applied to the first joint (e.g., hip/thigh).
-   * @param T2 Torque applied to the second joint (e.g., knee/calf).
-   */
-  void leg_conv_t(double T1, double T2);
+  Eigen::Matrix2d jacobian() const;
+  // Solves J^T [F, Tp] = tau. Failure leaves out unchanged; it is not a zero-force measurement.
+  bool solveVirtualForce(double tau1, double tau2, LegForce& out, double min_rcond = 1e-4) const;
+  // Same solve for a time-aligned historical Jacobian. Scale the radial row before conditioning.
+  static bool solveVirtualForce(const Eigen::Matrix2d& jacobian, double length_scale,
+                                const Eigen::Vector2d& torque, LegForce& out, double min_rcond = 1e-4);
 
   /**
    * @brief Calculate and update the internal Jacobian matrix of the leg mechanism.
@@ -117,32 +116,14 @@ public:
   {
     return spd_;
   }
-  inline const LegForce getForceReal() const
-  {
-    return force_real_;
-  }
-
 private:
-  /**
-   * @brief Calculate the Jacobian matrix of the leg mechanism.
-   *
-   * The Jacobian J relates joint velocities to end-effector velocities:
-   * [v_L; v_phi] = J * [dphi1; dphi4]
-   *
-   * @param phi1 Current position of the first joint.
-   * @param phi4 Current position of the second joint.
-   * @param J    Output 2x2 Jacobian matrix.
-   */
-  void calc_jacobian(double phi1, double phi4, double J[2][2]);
-
-  double J_[2][2];
+  double J_[2][2]{};
   double phi1_, phi4_;
-  double dphi1_, dphi4_;
   LegPos pos_;
-  LegSpd spd_;
-  LegForce force_real_;
+  LegSpd spd_{};
 
   double l1_, l2_, l3_, l4_, l5_;
+  bool speed_filter_initialized_{ false };
 };
 using VMCPtr = std::shared_ptr<VMC>;
 }  // namespace rm_chassis_controllers

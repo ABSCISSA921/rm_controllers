@@ -1,40 +1,33 @@
 #pragma once
+
 #include <control_toolbox/pid.h>
 #include <hardware_interface/joint_command_interface.h>
 #include "mode_base.h"
-#include "bipedal_wheel_controller/normal_reference.h"
+#include "jump.h"
 
 namespace rm_chassis_controllers
 {
 class Normal : public ModeBase
 {
 public:
-  Normal(BipedalControllerInterface* c, const std::vector<hardware_interface::JointHandle*>& joints,
-         const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* yaw, control_toolbox::Pid* theta_diff,
-         control_toolbox::Pid* roll, control_toolbox::Pid* wheel_diff,
-         const std::vector<control_toolbox::Pid*>& thetas = {});
-  Normal(BipedalControllerInterface* c, const std::vector<hardware_interface::JointHandle*>& joints,
-         const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll)
-    : Normal(c, joints, legs, nullptr, nullptr, roll, nullptr)
-  {
-  }
+  Normal(BipedalControllerInterface* controller, const std::vector<hardware_interface::JointHandle*>& joints,
+         const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll);
+
   void execute(const ros::Time& time, const ros::Duration& period) override;
-  const char* name() const override
-  {
-    return "NORMAL";
-  }
+  void reset() override;
+  const char* name() const override { return "NORMAL"; }
+  const JumpStateMachine::Decision& jumpDecision() const { return decision_; }
 
 private:
-  void computeFeedback(double velocity, double yaw_rate);
+  friend class BipedalObservationTest;
   void requestMode(int mode);
-  void executeJump(const ros::Time& time, const ros::Duration& period);
-  std::vector<control_toolbox::Pid*> thetas_;
-  control_toolbox::Pid *yaw_, *theta_diff_, *wheel_diff_;
-  JumpPhase jump_phase_{ IDLE };
-  double last_jump_time_{ -1e9 }, jump_dwell_{ 0. };
+
+  JumpStateMachine jump_;
+  JumpStateMachine::Decision decision_;
   std::vector<hardware_interface::JointHandle*> joints_;
   std::vector<control_toolbox::Pid*> legs_;
   control_toolbox::Pid* roll_;
-  LengthReference length_reference_;
+
+  Eigen::Vector2d length_reference_{ Eigen::Vector2d::Zero() };
 };
 }  // namespace rm_chassis_controllers

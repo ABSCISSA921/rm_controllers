@@ -154,8 +154,6 @@ void StandUp::setUpLegMotion(const LegPosture &posture, const LegOrientation &ot
       legCommand.desired_length = 0.12f;
       legCommand.desired_angle = 0.0f;
       //        legCommand.desired_angle = leg_theta;
-      //        double h = controller->getChassisGeometryParams()->chassis_height;
-      //        legCommand.desired_angle = acos(h / leg_length);
     }
     break;
   }

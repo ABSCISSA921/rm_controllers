@@ -14,7 +14,6 @@ ModeManager::ModeManager(BipedalControllerInterface *controller, ros::NodeHandle
   const std::pair<const char *, control_toolbox::Pid *> pids[] = {
       {"pid_theta_diff", &pid_theta_diff_},
       {"pid_yaw_vel", &pid_yaw_vel_},
-      {"pid_wheel_vel_diff", &pid_wheel_vel_diff_},
       {"pid_left_leg", &pid_left_leg_},
       {"pid_right_leg", &pid_right_leg_},
       {"pid_roll", &pid_roll_},
@@ -41,9 +40,7 @@ ModeManager::ModeManager(BipedalControllerInterface *controller, ros::NodeHandle
   pid_legs_stand_up_.push_back(&pid_left_leg_stand_up_);
   pid_legs_stand_up_.push_back(&pid_right_leg_stand_up_);
 
-  mode_map_.emplace(BalanceMode::NORMAL,
-                    std::make_shared<Normal>(controller, joint_handles, pid_legs_, &pid_yaw_vel_, &pid_theta_diff_,
-                                             &pid_roll_, &pid_wheel_vel_diff_, pid_thetas_));
+  mode_map_.emplace(BalanceMode::NORMAL, std::make_shared<Normal>(controller, joint_handles, pid_legs_, &pid_roll_));
   mode_map_.emplace(BalanceMode::STAND_UP,
                     std::make_shared<StandUp>(controller, joint_handles, pid_legs_stand_up_, pid_thetas_));
   mode_map_.emplace(BalanceMode::SIT_DOWN, std::make_shared<SitDown>(controller, joint_handles, pid_wheels_));

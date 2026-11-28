@@ -19,6 +19,7 @@
 #include <std_msgs/Float64.h>
 #include <std_msgs/Bool.h>
 #include <std_srvs/Trigger.h>
+#include <tf2/LinearMath/Quaternion.h>
 #include <atomic>
 #include <dynamic_reconfigure/server.h>
 #include <rm_chassis_controllers/LQRWeightConfig.h>
@@ -43,7 +44,6 @@ class BipedalController : public ChassisBase<rm_control::RobotStateInterface, ha
 public:
   BipedalController() = default;
   const Config &getLqrConfig() const override { return lqr_config_; }
-  NormalFeedback &getNormalFeedback() override { return normal_feedback_; }
   const ControlParams &getActionParams() const override { return action_params_; }
   int getBalanceMode() const override { return balance_mode_; }
   bool init(hardware_interface::RobotHW *robot_hw, ros::NodeHandle &root_nh, ros::NodeHandle &controller_nh) override;
@@ -57,22 +57,15 @@ public:
   const std::shared_ptr<ModelParams>& getModelParams() const override { return model_params_; }
   const std::shared_ptr<LegStateThresholdParams>& getLegThresholdParams() const override { return leg_threshold_params_; }
   const std::shared_ptr<ChassisGeometryParams>& getChassisGeometryParams() const override { return chassis_geometry_params_; }
-  double getLegCmd() const override { return legCmd_; }
-  double getJumpCmd() const override { return jumpCmd_; }
   int getBaseState() const override { return state_; }
-  inline double getDefaultLegLength() const override { return default_leg_length_;}
   geometry_msgs::Vector3 getVelCmd() override { return vel_cmd_; }
   inline const ChassisState& getChassisState() override { return chassis_state_; };
   inline LegState& getLegState(Side side) override { return leg_state_[side]; };
-  inline bool getDown5cmStairFlag() const override { return down_5cm_stair_flag_.load(std::memory_order_acquire); }
-  inline void setDown5cmStairFlag(bool flag) override { down_5cm_stair_flag_.store(flag, std::memory_order_release); }
   inline void setStateChange(bool state) override { balance_state_changed_ = state; }
   inline void setCompleteStand(bool state) override { complete_stand_ = state; }
-  void setJumpCmd(bool cmd) override { jumpCmd_ = cmd; }
   void setMode(int mode) override { balance_mode_ = mode; }
   inline void clearRecoveryFlag() override { overturn_ = false; }
   double f_spring_force(double L0) override;
-  void pubState() override;
   void pubLegLenStatus(const bool& upstair_flag) override;
   void setRecoveryLegSpdTurnback(bool recovery_leg_spd_turnback) override { recovery_leg_spd_turnback_ = recovery_leg_spd_turnback; }
   bool getRecoveryLegSpdTurnback() const override { return recovery_leg_spd_turnback_.load(std::memory_order_acquire);}
@@ -85,17 +78,26 @@ protected:
 private:
   friend class Normal;
   friend class BipedalObservationTest; // Offline regression of the real observation/mode functions.
-  void updateEstimation(const ros::Time &time, const ros::Duration &period);
+  void updateEstimation();
   void updateChassisState();
+  void pubState();
   void publishMode();
   void publishCompatibilityStatus(const ros::Time &time);
   ControlParams action_params_;
   VelocityKalmanFilter velocity_kf_;
+  ContactEstimator contact_estimator_;
+  bool contact_estimator_enabled_{ false };
+  double contact_effort_delay_{ 0. }, contact_acceleration_delay_{ 0. };
+  tf2::Quaternion rotation_base_imu_; // Fixed URDF installation, loaded before control starts.
   Eigen::Matrix3d rotation_world_base_{Eigen::Matrix3d::Identity()};
   Eigen::Vector3d imu_position_base_{Eigen::Vector3d::Zero()}, hip_midpoint_base_{Eigen::Vector3d::Zero()};
-  void setupVelocityEstimator(ros::NodeHandle &controller_nh);
-  void updateGroundVelocity();
+  bool setupVelocityEstimator(ros::NodeHandle &controller_nh);
+  bool setupContactEstimator(ros::NodeHandle &controller_nh);
+  void updateContactEstimation(const ros::Time& time);
+  void updateNormalVelocity(double time);
   void integrateVelocity();
+  std::atomic_bool jump_active_{false};
+  bool setupJumpParams(ros::NodeHandle& controller_nh);
 
   bool setupParams(ros::NodeHandle &controller_nh);
   bool loadLqrParams(ros::NodeHandle &controller_nh, Config &config);
@@ -109,14 +111,12 @@ private:
   std::unique_ptr<dynamic_reconfigure::Server<LQRWeightConfig>> lqr_server_;
   bool setupModelParams(ros::NodeHandle &controller_nh);
   bool setupThresholdParams(ros::NodeHandle &controller_nh);
-  bool setupSpringParams(ros::NodeHandle &controller_nh);
   bool setupChassisGeometryParams(ros::NodeHandle &controller_nh);
   void triggerDown5cmStairAction() { down_5cm_stair_flag_.store(true, std::memory_order_release); }
   bool down5cmStairSrvCallback(std_srvs::Trigger::Request &req, std_srvs::Trigger::Response &res);
   geometry_msgs::Twist odometry() override;
 
   std::shared_ptr<ModelParams> model_params_;
-  std::shared_ptr<SpringParams> spring_params_;
   std::shared_ptr<ChassisGeometryParams> chassis_geometry_params_;
   std::shared_ptr<LegStateThresholdParams> leg_threshold_params_;
 
@@ -134,7 +134,7 @@ private:
   std::atomic<bool> recovery_leg_spd_turnback_{false};
 
   // handles
-  hardware_interface::ImuSensorHandle imu_handle_, gimbal_imu_handle_;
+  hardware_interface::ImuSensorHandle imu_handle_;
   hardware_interface::JointHandle left_wheel_joint_handle_, right_wheel_joint_handle_;
   hardware_interface::JointHandle left_hip_joint_handle_, left_knee_joint_handle_, right_hip_joint_handle_,
       right_knee_joint_handle_;

@@ -4,7 +4,7 @@
 
 namespace rm_chassis_controllers
 {
-// Normal-ground [IMU heading velocity, its derivative] estimator.
+// Normal [IMU heading velocity, its derivative] estimator, with selectable observations.
 // Adapts the original velocity/acceleration KF idea without changing K10's wheel-midpoint V.
 class VelocityKalmanFilter
 {
@@ -16,8 +16,7 @@ public:
     double velocity_stddev{ 0.03 };                                         // m/s
     double acceleration_stddev{ 0.5 };                                      // m/s^2
     double velocity_filter_tau{ 0.002 }, acceleration_filter_tau{ 0.001 };  // s
-    double velocity_residual_threshold{ 0.12 };                             // m/s, before measurement assimilation
-    double velocity_noise_multiplier{ 25. }; 
+    double max_prediction_time{.05}; // No-IMU prediction validity budget, s.
   };
 
   struct Input
@@ -28,11 +27,13 @@ public:
     Eigen::Vector3d imu_position_base;
     Eigen::Vector3d wheel_midpoint_base, wheel_midpoint_rate_base;
     double kinematic_velocity, dt;
+    bool use_velocity{true}, use_acceleration{true};
   };
 
   struct Output
   {
-    double velocity; 
+    double velocity{0.};
+    bool valid{false};
   };
 
   void configure(const Params& params);
@@ -41,7 +42,8 @@ public:
 
 private:
   Params params_;
-  bool initialized_{ false };
+  bool initialized_{ false }, previous_velocity_{false}, previous_acceleration_{false};
+  double prediction_age_{0.};
   Eigen::Vector2d state_{ Eigen::Vector2d::Zero() }, observation_{ Eigen::Vector2d::Zero() };
   double point_velocity_filtered_{ 0. };
   Eigen::Matrix2d covariance_{ Eigen::Matrix2d::Zero() };

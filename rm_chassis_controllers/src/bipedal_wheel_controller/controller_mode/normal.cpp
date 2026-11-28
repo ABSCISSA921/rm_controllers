@@ -1,285 +1,285 @@
 #include "bipedal_wheel_controller/controller_mode/normal.h"
 #include "bipedal_wheel_controller/controller.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
 namespace rm_chassis_controllers
 {
-Normal::Normal(BipedalControllerInterface *c, const std::vector<hardware_interface::JointHandle *> &joints,
-               const std::vector<control_toolbox::Pid *> &legs, control_toolbox::Pid *yaw,
-               control_toolbox::Pid *theta_diff, control_toolbox::Pid *roll, control_toolbox::Pid *wheel_diff,
-               const std::vector<control_toolbox::Pid *> &thetas)
-    : ModeBase(c), thetas_(thetas), yaw_(yaw), theta_diff_(theta_diff), wheel_diff_(wheel_diff), joints_(joints),
-      legs_(legs), roll_(roll)
+namespace
+{
+int postureMode(const ChassisState& state, double reference_length)
+{
+  if (std::abs(state.x[THETA_L]) > 1. || std::abs(state.x[THETA_R]) > 1. ||
+      std::abs(state.x[BODY_PITCH]) > .6 || std::abs(state.roll) > .8)
+    return SIT_DOWN;
+  if (reference_length < .22 && (std::abs(state.x[BODY_PITCH]) > .4 || std::abs(state.roll) > .4))
+    return PROTECT;
+  return NORMAL;
+}
+}  // namespace
+
+Normal::Normal(BipedalControllerInterface* controller, const std::vector<hardware_interface::JointHandle*>& joints,
+               const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll)
+  : ModeBase(controller), jump_(controller->getActionParams().jump), joints_(joints), legs_(legs), roll_(roll)
 {
 }
-void Normal::execute(const ros::Time &time, const ros::Duration &period)
+
+void Normal::reset()
 {
-  auto &feedback = controller->getNormalFeedback();
-  const auto &chassis = controller->getChassisState();
-  auto &left = controller->getLegState(LEFT);
-  auto &right = controller->getLegState(RIGHT);
-  const auto &lp = left.vmc->getPos();
-  const auto &rp = right.vmc->getPos();
+  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
+  jump_.reset(controller->jumpCmd_);
+  decision_ = JumpStateMachine::Decision{};
+  controller->jump_active_.store(false, std::memory_order_release);
+}
+
+void Normal::execute(const ros::Time& time, const ros::Duration& period)
+{
+  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
+  auto& feedback = controller->normal_feedback_;
+  auto& state = controller->chassis_state_;
+  const auto& action = controller->action_params_;
+
   if (!controller->getStateChange())
   {
-    jump_phase_ = IDLE;
-    jump_dwell_ = 0.;
-    length_reference_.reset((lp.L0 + rp.L0) / 2.);
+    reset();
+    jump_.configure(action.jump);
+    controller->velocity_kf_.reset();
     roll_->reset();
-    for (auto *pid : legs_)
+    for (auto* pid : legs_)
       pid->reset();
-    feedback.active = false;
-    feedback.reference_valid = false;
+    feedback.active = feedback.reference_valid = false;
+    length_reference_.setConstant(controller->complete_stand_ ? controller->legCmd_ : controller->default_leg_length_);
     controller->setStateChange(true);
     ROS_INFO("[balance] Enter NORMAL with ten-state feedback");
   }
-  const auto &action = controller->getActionParams();
-  if (controller->getOverturn())
-  {
-    requestMode(RECOVER);
-    return;
-  }
-  if (controller->getDown5cmStairFlag() &&
-      (std::abs(chassis.x[BODY_PITCH]) > action.down5cmStairPitchThreshold ||
-       std::abs(chassis.x[THETA_L]) > action.down5cmStairThetaThreshold ||
-       std::abs(chassis.x[THETA_R]) > action.down5cmStairThetaThreshold))
-  {
-    controller->setDown5cmStairFlag(false);
-    requestMode(SIT_DOWN);
-    return;
-  }
-  if (jump_phase_ == IDLE && controller->getJumpCmd() && time.toSec() - last_jump_time_ > action.jumpOverTime_)
-  {
-    jump_phase_ = LEG_RETRACTION;
-    jump_dwell_ = 0.;
-    feedback.active = false;
-    feedback.reference_valid = false;
-    ROS_INFO("[balance] Jump start: original axial stages with mechanical swing PID");
-  }
-  if (jump_phase_ != IDLE)
-  {
-    executeJump(time, period);
-    return;
-  }
+
+  // Update velocity KF once before routing and control.
+  controller->updateNormalVelocity(time.toSec());
+  const bool was_active = jump_.active();
   const auto command = controller->getVelCmd();
-  // Original automatic stair trigger, evaluated before ground-LQR feedback.
-  if (controller->getCompleteStand() &&
-      std::abs((chassis.x[THETA_L] + chassis.x[THETA_R]) / 2.) > .50 && std::abs(command.x) > .1 &&
-      std::abs(chassis.x[V]) > .1 && (lp.L0 + rp.L0) / 2. > .30 && controller->getLegCmd() > .30)
+
+  int requested_mode = controller->getOverturn() ? RECOVER : NORMAL;
+  if (was_active)
+    controller->down_5cm_stair_flag_.store(false, std::memory_order_release);
+  const bool down_stair = controller->down_5cm_stair_flag_.load(std::memory_order_acquire);
+  const bool automatic_stair = !was_active && controller->complete_stand_ &&
+      std::abs((state.x[THETA_L] + state.x[THETA_R]) / 2.) > .50 && std::abs(command.x) > .1 &&
+      std::abs(state.x[V]) > .1 && state.length.mean() > .30 && controller->legCmd_ > .30;
+  if (requested_mode == NORMAL && down_stair &&
+      (std::abs(state.x[BODY_PITCH]) > action.down5cmStairPitchThreshold ||
+       std::abs(state.x[THETA_L]) > action.down5cmStairThetaThreshold ||
+       std::abs(state.x[THETA_R]) > action.down5cmStairThetaThreshold))
+  {
+    controller->down_5cm_stair_flag_.store(false, std::memory_order_release);
+    requested_mode = SIT_DOWN;
+  }
+  if (requested_mode == NORMAL && automatic_stair)
   {
     controller->pubLegLenStatus(false);
-    requestMode(UPSTAIRS);
-    return;
+    requested_mode = UPSTAIRS;
   }
-  // Match A's action-stage condition exactly: abs(theta_L + theta_R) / 2,
-  // rather than the mean of the two angle magnitudes.
-  if (!controller->getCompleteStand() && std::abs(chassis.x[BODY_PITCH]) < .2 &&
-      std::abs(chassis.x[THETA_L] + chassis.x[THETA_R]) / 2. < .2)
+  if (!was_active && !controller->complete_stand_ && std::abs(state.x[BODY_PITCH]) < .2 &&
+      std::abs(state.x[THETA_L] + state.x[THETA_R]) / 2. < .2)
+    controller->complete_stand_ = true;
+
+  const double ordinary_length = controller->complete_stand_ ? controller->legCmd_ : controller->default_leg_length_;
+  const bool initialize_reference = !feedback.reference_valid;
+  if (initialize_reference)
   {
-    controller->setCompleteStand(true);
-    ROS_INFO("[balance] Original Normal standing condition reached");
+    feedback.reference.setZero();
+    state.x[S] = 0.;
+    feedback.reference[YAW] = state.x[YAW];
+    feedback.reference_valid = true;
   }
-  const bool complete_stand = controller->getCompleteStand();
-  const double requested_length = complete_stand ? controller->getLegCmd() : controller->getDefaultLegLength();
-  auto *bipedal_controller = static_cast<BipedalController *>(controller);
-  // Keep the original action-stage posture routing, independent of model trim checks.
-  if (std::abs(chassis.x[THETA_L]) > 1.0)
-  {
-    requestMode(SIT_DOWN);
-    return;
-  }
-  if (std::abs(chassis.x[THETA_R]) > 1.0)
-  {
-    requestMode(SIT_DOWN);
-    return;
-  }
-  if (std::abs(chassis.x[BODY_PITCH]) > .6)
-  {
-    requestMode(SIT_DOWN);
-    return;
-  }
-  if (std::abs(chassis.roll) > .8)
-  {
-    requestMode(SIT_DOWN);
-    return;
-  }
-  if (requested_length < .22)
-  {
-    if (std::abs(chassis.x[THETA_L]) > 1.0)
-    {
-      requestMode(PROTECT);
-      return;
-    }
-    if (std::abs(chassis.x[THETA_R]) > 1.0)
-    {
-      requestMode(PROTECT);
-      return;
-    }
-    if (std::abs(chassis.x[BODY_PITCH]) > .4)
-    {
-      requestMode(PROTECT);
-      return;
-    }
-    if (std::abs(chassis.roll) > .4)
-    {
-      requestMode(PROTECT);
-      return;
-    }
-  }
-  bipedal_controller->updateGroundVelocity();
-  // Lower this lateral acceleration threshold to slow down earlier in turns (m/s^2).
-  constexpr double turning_acceleration_threshold = 9.0;
-  const double circle = chassis.x[V] * chassis.x[YAW_RATE];
-  // Scale both references equally to preserve the commanded turn radius.
-  const double alpha =
-      std::abs(circle) > turning_acceleration_threshold ? turning_acceleration_threshold / std::abs(circle) : 1.;
-  const double velocity_reference = complete_stand ? alpha * command.x : 0.;
-  computeFeedback(velocity_reference, alpha * command.z);
-  // Second-order length shaping is inactive; retain the former path for reference.
-  // if (complete_stand)
-  //   length_reference_.update(requested_length, chassis.dt, config.length_reference_tau);
-  // else
-  //   length_reference_.reset(requested_length);
-  // Pass the effective target to the existing PID on this cycle.
-  // This resets only the unused length generator.
-  length_reference_.reset(requested_length);
-  const double current_length = (lp.L0 + rp.L0) / 2.;
-  const double roll_force = roll_->computeCommand(-chassis.roll, -chassis.roll_rate, period);
-  const auto &model = controller->getModelParams();
+
+  // Single LQR evaluation per cycle.
+  Gain10 gain;
+  Input4 feedforward;
+  State10 equilibrium;
+  evaluate(controller->lqr_config_, state.length, gain, feedforward, &equilibrium);
+
+  const auto& model = controller->getModelParams();
   const double track = controller->getChassisGeometryParams()->wheel_track;
-  auto &force = feedback.axial_force;
+  const auto leg_gains = legs_[0]->getGains();
+
+  JumpStateMachine::Command cmd;
+  cmd.time = time.toSec();
+  cmd.request = controller->jumpCmd_;
+  cmd.ready = controller->complete_stand_;
+  cmd.blocked = down_stair || automatic_stair || requested_mode != NORMAL;
+  cmd.ground_allowed = postureMode(state, was_active ? decision_.length_ref.minCoeff() : ordinary_length) == NORMAL;
+  cmd.velocity = command.x;
+  cmd.yaw_rate = command.z;
+  cmd.ordinary_length = ordinary_length;
+  cmd.wheel_radius = controller->lqr_config_.wheel_radius;
+  cmd.normal_gravity = model->f_gravity;
+  cmd.normal_leg_kp = leg_gains.p_gain_;
+  cmd.normal_leg_ki = leg_gains.i_gain_;
+  cmd.normal_leg_kd = leg_gains.d_gain_;
+  cmd.normal_leg_imax = leg_gains.i_max_;
+  cmd.equilibrium = equilibrium;
   for (int side = 0; side < 2; ++side)
   {
-    const auto &pos = side == LEFT ? lp : rp;
-    // Differentiate the measured mean leg length, not a discrete setpoint
-    // change. This keeps the existing P/I/D gains while avoiding a derivative
-    // kick when complete_stand opens the .20 m command.
-    const double length_error = length_reference_.position - current_length;
-    const double length_error_dot = -chassis.dlength.mean();
-    double pid = legs_[side]->computeCommand(length_error, length_error_dot, period);
+    const auto& vmc = *controller->getLegState(static_cast<Side>(side)).vmc;
+    cmd.mech_angle[side] = vmc.getPos().theta;
+    cmd.filtered_world_rate[side] = vmc.getSpd().dTheta + state.x[BODY_RATE];
+    cmd.leg_dq[2 * side] = joints_[2 * side]->getVelocity();
+    cmd.leg_dq[2 * side + 1] = joints_[2 * side + 1]->getVelocity();
+  }
+
+  const auto previous_phase = decision_.phase;
+  decision_ = jump_.stepPhase(state, cmd);
+  controller->jump_active_.store(decision_.active, std::memory_order_release);
+
+  if (previous_phase != decision_.phase)
+  {
+    ROS_INFO("[jump] phase %s -> %s", JumpStateMachine::phaseName(previous_phase),
+             JumpStateMachine::phaseName(decision_.phase));
+  }
+  if (decision_.entered_landing)
+  {
+    state.x[S] = 0.;
+    feedback.reference[S] = 0.;
+    feedback.reference[YAW] = state.x[YAW];
+  }
+  if (decision_.returned_idle)
+  {
+    state.x[S] = 0.;
+    feedback.reference[S] = 0.;
+    roll_->reset();
+    for (int side = 0; side < 2; ++side)
+    {
+      const auto gains = legs_[side]->getGains();
+      legs_[side]->reset(-state.dlength.mean(), gains.i_gain_ != 0. ? decision_.integral / gains.i_gain_ : 0.);
+    }
+  }
+
+  length_reference_.setConstant(ordinary_length);
+  if (requested_mode == NORMAL)
+  {
+    if (!decision_.active || decision_.ground_control)
+      requested_mode = postureMode(state, decision_.active ? decision_.length_ref.minCoeff() : ordinary_length);
+    else if (std::abs(state.x[THETA_L]) > 1. || std::abs(state.x[THETA_R]) > 1. ||
+             std::abs(state.x[BODY_PITCH]) > .6 || std::abs(state.roll) > .8)
+      requested_mode = SIT_DOWN;
+  }
+
+  if (decision_.active && !decision_.integrate_position)
+  {
+    state.x[S] = 0.;
+    feedback.reference[S] = 0.;
+    state.x_vel = state.x[V];
+  }
+  else
+  {
+    controller->integrateVelocity();
+    if (initialize_reference && !decision_.active)
+      state.x[S] = 0.;
+  }
+
+  if (requested_mode != NORMAL)
+  {
+    requestMode(requested_mode);
+    setJointCommands(joints_, { 0., 0., { 0., 0. } }, { 0., 0., { 0., 0. } });
+    return;
+  }
+
+  if (decision_.active)
+  {
+    feedback.reference[V] = decision_.v_ref;
+    feedback.reference[YAW_RATE] = command.z;
+    feedback.reference[YAW] += command.z * state.dt;
+    for (int i : { THETA_L, DTHETA_L, THETA_R, DTHETA_R, BODY_PITCH, BODY_RATE })
+      feedback.reference[i] = equilibrium[i];
+    const Input4 lqr_u = feedforward - gain * (state.x - feedback.reference);
+
+    if (decision_.phase == JumpPhase::AIRBORNE)
+    {
+      roll_->reset();
+      cmd.roll_force = 0.;
+      cmd.turning_force.setZero();
+    }
+    else
+    {
+      cmd.roll_force = roll_->computeCommand(-state.roll, -state.roll_rate, period);
+      const double circle = state.x[V] * command.z;
+      for (int side = 0; side < 2; ++side)
+        cmd.turning_force[side] = model->M * circle * state.length[side] / track;
+    }
+
+    std::array<Eigen::Matrix2d, 2> jacobians;
+    Eigen::Vector2d spring_forces;
+    for (int side = 0; side < 2; ++side)
+    {
+      jacobians[side] = controller->getLegState(static_cast<Side>(side)).vmc->jacobian();
+      spring_forces[side] = controller->f_spring_force(state.length[side]);
+    }
+
+    const JumpStateMachine::Output out = jump_.computeCommand(state, cmd, lqr_u, jacobians, spring_forces);
+    length_reference_ = out.length_ref;
+    joints_[0]->setCommand(out.leg_tau[0]);
+    joints_[1]->setCommand(out.leg_tau[1]);
+    joints_[2]->setCommand(out.leg_tau[2]);
+    joints_[3]->setCommand(out.leg_tau[3]);
+    joints_[4]->setCommand(out.tw[0]);
+    joints_[5]->setCommand(out.tw[1]);
+
+    feedback.output << out.tw[0], out.tw[1], out.tp[0], out.tp[1];
+    feedback.axial_force = out.motor_force;
+    feedback.active = true;
+    return;
+  }
+
+  // Ordinary Normal ten-state control (unrelated to jump).
+  const double circle = state.x[V] * state.x[YAW_RATE];
+  constexpr double turning_acc_limit = 9.;
+  const double alpha = std::abs(circle) > turning_acc_limit ? turning_acc_limit / std::abs(circle) : 1.;
+  feedback.reference[V] = controller->complete_stand_ ? alpha * command.x : 0.;
+  feedback.reference[YAW_RATE] = alpha * command.z;
+  feedback.reference[YAW] += feedback.reference[YAW_RATE] * state.dt;
+  for (int i : { THETA_L, DTHETA_L, THETA_R, DTHETA_R, BODY_PITCH, BODY_RATE })
+    feedback.reference[i] = equilibrium[i];
+  const Input4 input = feedforward - gain * (state.x - feedback.reference);
+
+  const double roll_force = roll_->computeCommand(-state.roll, -state.roll_rate, period);
+  Eigen::Vector2d force = Eigen::Vector2d::Zero();
+  for (int side = 0; side < 2; ++side)
+  {
+    const auto& pos = controller->getLegState(static_cast<Side>(side)).vmc->getPos();
+    double pid = legs_[side]->computeCommand(length_reference_.mean() - state.length.mean(), -state.dlength.mean(), period);
     clamp(pid, -150., 150.);
     const double turning = model->M * circle * pos.L0 / track;
-    const double turning_force = side == LEFT ? -turning : turning;
-    const double gravity_force = model->f_gravity / std::cos(pos.theta);
-    const double roll_component = side == LEFT ? roll_force : -roll_force;
-    const double spring_force = -controller->f_spring_force(pos.L0);
-    force[side] = pid + turning_force + gravity_force + roll_component + spring_force;
+    const double spring = controller->f_spring_force(pos.L0);
+    force[side] = pid + (side == LEFT ? -turning + roll_force : turning - roll_force) +
+                  model->f_gravity / std::cos(pos.theta) - spring;
   }
-  auto map = [&](const Input4 &input) {
-    double lt[2], rt[2];
-    left.vmc->leg_conv(force[0], input[2], lt);
-    right.vmc->leg_conv(force[1], input[3], rt);
-    Joint6 out;
-    out << lt[0], lt[1], rt[0], rt[1], input[0], input[1];
-    return out;
-  };
-  const auto commands = map(feedback.output);
-  for (int i = 0; i < 6; ++i)
-    joints_[i]->setCommand(commands[i]);
+
+  double lt[2], rt[2];
+  controller->getLegState(LEFT).vmc->leg_conv(force[0], input[2], lt);
+  controller->getLegState(RIGHT).vmc->leg_conv(force[1], input[3], rt);
+  joints_[0]->setCommand(lt[0]);
+  joints_[1]->setCommand(lt[1]);
+  joints_[2]->setCommand(rt[0]);
+  joints_[3]->setCommand(rt[1]);
+  joints_[4]->setCommand(input[0]);
+  joints_[5]->setCommand(input[1]);
+
+  feedback.output = input;
+  feedback.axial_force = force;
+  feedback.active = true;
 }
 
 void Normal::requestMode(int mode)
 {
-  // All Normal action exits occur before the ground KF/feedback branch.
-  auto* bipedal_controller = static_cast<BipedalController*>(controller);
-  bipedal_controller->integrateVelocity();
+  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
   if (mode == PROTECT || mode == SIT_DOWN)
-    bipedal_controller->chassis_state_.x[S] = 0.;
-  auto &result = controller->getNormalFeedback();
-  result.active = result.reference_valid = false;
+    controller->chassis_state_.x[S] = 0.;
+  controller->normal_feedback_.active = controller->normal_feedback_.reference_valid = false;
   controller->setMode(mode);
   controller->setStateChange(false);
   controller->setCompleteStand(false);
-  controller->setJumpCmd(false);
-  jump_phase_ = IDLE;
-  if (!joints_.empty())
-    setJointCommands(joints_, {0, 0, {0., 0.}}, {0, 0, {0., 0.}});
+  reset();
 }
-void Normal::executeJump(const ros::Time &time, const ros::Duration &period)
-{
-  static_cast<BipedalController *>(controller)->integrateVelocity();
-  const auto &action = controller->getActionParams();
-  const auto &body = controller->getChassisState();
-  auto &left = controller->getLegState(LEFT);
-  auto &right = controller->getLegState(RIGHT);
-  const double length = (left.vmc->getPos().L0 + right.vmc->getPos().L0) / 2.;
-  const double gravity = controller->getModelParams()->f_gravity;
-  const double roll_force = roll_->computeCommand(-body.roll, -body.roll_rate, period);
-  LegCommand commands[2]{};
-  for (int side = 0; side < 2; ++side)
-  {
-    auto &leg = side == 0 ? left : right;
-    const auto &pos = leg.vmc->getPos();
-    const double x = (pos.L0 - .12) / (.35 - .11);
-    const double shape = 1. - 3. * x * x + 2. * x * x * x;
-    double force = 0.;
-    if (jump_phase_ == LEG_RETRACTION)
-      force = legs_[side]->computeCommand(jumpLengthDes[LEG_RETRACTION].second - .02 - length, period) +
-              gravity / std::cos(pos.theta) + (side == 0 ? roll_force : -roll_force);
-    else if (jump_phase_ == JUMP_UP)
-      force = action.jump_up_force * shape + gravity;
-    else
-    {
-      const double flipped = 1. - x;
-      force = -action.off_ground_force * (1. - 3. * flipped * flipped + 2. * flipped * flipped * flipped);
-    }
-    commands[side].force = force - controller->f_spring_force(pos.L0);
-    // The ground K10 is not used during the jump action.
-    // This is the original action's mechanical PID port, replacing only the old K6 flight row.
-    commands[side].torque = thetas_[side]->computeCommand(-pos.theta, period);
-    leg.vmc->leg_conv(commands[side].force, commands[side].torque, commands[side].input);
-  }
-  setJointCommands(joints_, commands[0], commands[1]);
-  const bool arrived =
-      jump_phase_ == LEG_RETRACTION ? length < .13 : jump_phase_ == JUMP_UP ? length > .33 : length < .14;
-  if (arrived)
-    jump_dwell_ += period.toSec();
-  const double dwell = jump_phase_ == LEG_RETRACTION ? .010 : jump_phase_ == JUMP_UP ? .004 : .100;
-  if (jump_dwell_ >= dwell)
-  {
-    jump_dwell_ = 0.;
-    if (jump_phase_ == LEG_RETRACTION)
-      jump_phase_ = JUMP_UP;
-    else if (jump_phase_ == JUMP_UP)
-      jump_phase_ = OFF_GROUND;
-    else
-    {
-      jump_phase_ = IDLE;
-      last_jump_time_ = time.toSec();
-      controller->setJumpCmd(false);
-      controller->setStateChange(false);
-      controller->setCompleteStand(false);
-      auto &result = controller->getNormalFeedback();
-      result.reference_valid = false;
-      ROS_INFO("[balance] Jump end; re-enter Normal ten-state feedback");
-    }
-  }
-}
-
-void Normal::computeFeedback(double velocity, double yaw_rate)
-{
-  auto &feedback = controller->getNormalFeedback();
-  const auto &chassis = controller->getChassisState();
-  const auto &config = controller->getLqrConfig();
-  Gain10 gain;
-  Input4 feedforward;
-  State10 equilibrium;
-  evaluate(config, chassis.length, gain, feedforward, &equilibrium);
-  auto *bipedal_controller = static_cast<BipedalController *>(controller);
-  if (!feedback.reference_valid)
-  {
-    feedback.reference.setZero();
-    bipedal_controller->chassis_state_.x[S] = 0.;
-    feedback.reference[YAW] = chassis.x[YAW];
-    feedback.reference_valid = true;
-  }
-  // Absolute physical angles remain in the observation. Only the commanded static
-  // equilibrium is scheduled; S is cleared and yaw reference initialized on Normal entry.
-  for (int i : {THETA_L, THETA_R, BODY_PITCH})
-    feedback.reference[i] = equilibrium[i];
-  feedback.reference[V] = velocity;
-  feedback.reference[YAW_RATE] = yaw_rate;
-  feedback.reference[YAW] += yaw_rate * chassis.dt;
-  feedback.output = feedforward - gain * (chassis.x - feedback.reference);
-  feedback.active = true;
-}
-
-} // namespace rm_chassis_controllers
+}  // namespace rm_chassis_controllers

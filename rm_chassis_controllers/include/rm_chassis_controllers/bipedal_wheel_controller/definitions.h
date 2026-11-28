@@ -5,6 +5,7 @@
 #pragma once
 
 #include "bipedal_wheel_controller/vmc/VMC.h"
+#include "bipedal_wheel_controller/estimation/contact_estimator.h"
 #include <array>
 #include <string>
 #include <Eigen/Core>
@@ -57,7 +58,6 @@ struct Config
   Eigen::Matrix<double, 2, 2> domain{Eigen::Matrix<double, 2, 2>::Zero()};
   Input4 uff{Input4::Zero()};
   double wheel_radius{0.};
-  double length_reference_tau{0.};
   PhysicalModel model;
   State10 q{State10::Zero()};
   Input4 r{Input4::Zero()};
@@ -73,11 +73,47 @@ struct NormalFeedback
   bool active{false}; // Selects Normal U4/F for status publication; does not authorize control.
 };
 
+struct JumpParams
+{
+  // Switch & cadence (2)
+  bool enabled{ false };
+  double cooldown{ 2.0 };
+
+  // Takeoff (9)
+  double thrust_force{ 350.0 }, thrust_length{ 0.25 };
+  double drive_kp{ 28.0 }, drive_kd{ 3.5 }, drive_pitch_target{ 0.08 }, drive_rate_target{ 0.35 };
+  double theta_eq_launch_max{ 0.11 }, preload_tilt_wait_max{ 0.80 }, cone_exit_angle{ 0.27 };
+
+  // Airborne (10)
+  double tuck_length{ 0.12 }, air_extend{ 0.25 }, air_extend_start{ 0.135 }, air_extend_time{ 0.17 };
+  double air_kp{ 850.0 }, air_kd{ 42.0 };
+  double air_theta{ 0.10 }, air_theta_kp{ 6.0 }, air_theta_kd{ 0.8 }, air_body_kd{ 1.8 };
+
+  // Landing (6)
+  double landing_v_hold{ 0.08 }, landing_v_blend{ 0.25 };
+  double landing_kp_init{ 1050.0 }, landing_kd{ 190.0 }, landing_shrink_time{ 0.55 }, landing_pitch_kd{ 4.0 };
+
+  // Hardware & framework invariants
+  static constexpr double kContactMaxAge = 0.01;
+  static constexpr double kJointTorqueBudget = 38.0;
+  static constexpr double kMotorTorqueMax = 40.0;
+  static constexpr double kMotorTorqueHighSpeed = 24.0;
+  static constexpr double kMotorDerateSpeedStart = 5.0;
+  static constexpr double kMotorDerateSpeedEnd = 10.46;
+  static constexpr double kWheelTorqueLimit = 3.58;
+  static constexpr double kSwingTorqueLimit = 12.0;
+  static constexpr double kAxialForceMin = -450.0;
+  static constexpr double kAxialForceMax = 500.0;
+  static constexpr double kSupportBias = 135.0;
+
+  bool valid() const;
+};
+
 struct ControlParams
 {
   double recovery_leg_speed{5.};
-  double jumpOverTime_{5.}, down5cmStairPitchThreshold{.1}, down5cmStairThetaThreshold{.2};
-  double jump_up_force{210.}, off_ground_force{90.};
+  double down5cmStairPitchThreshold{.1}, down5cmStairThetaThreshold{.2};
+  JumpParams jump;
 };
 struct ModelParams
 {
@@ -87,16 +123,7 @@ struct ModelParams
 
 struct ChassisGeometryParams
 {
-  double chassis_height; // 底盘高度 (m)
   double wheel_track;    // 轮距(左右)
-};
-
-struct SpringParams
-{
-  double s2;
-  double s3;
-  double alpha_s;
-  double f_spring; // Spring Force
 };
 
 struct LegStateThresholdParams
@@ -111,7 +138,6 @@ struct LegStateThresholdParams
   double upstair_des_length;
   double upstair_exit_theta_threshold;
   double upstair_exit_length_threshold;
-  double unstick_threshold;
   double arrive_time_threshold;
 };
 
@@ -127,14 +153,6 @@ enum LegOrientation
   UNDER,
   FRONT,
   BEHIND
-};
-
-enum JumpPhase
-{
-  LEG_RETRACTION,
-  JUMP_UP,
-  OFF_GROUND,
-  IDLE,
 };
 
 enum BalanceMode
@@ -168,9 +186,7 @@ struct LegPosture
 struct LegState
 {
   LegPosture posture;
-  double angle[2]; // [0]: hip, [1]: knee
   VMCPtr vmc{nullptr};
-  bool unstick = false;
 };
 
 struct ChassisState
@@ -179,6 +195,8 @@ struct ChassisState
   State10 x{State10::Zero()};
   Eigen::Vector2d length{Eigen::Vector2d::Zero()}, dlength{Eigen::Vector2d::Zero()};
   double dt{0.}; // Host-supplied computation step for integration and the velocity estimator.
+  ContactEstimate contact; // Shared observation; only Normal's jump consumes action events.
+  bool velocity_valid{false};
 
   // Raw body-frame IMU / wrapped attitude also serve recovery outside the LQR observation range.
   geometry_msgs::Vector3 angular_vel;
@@ -189,10 +207,6 @@ struct ChassisState
   double roll_rate = 0.0; // ZYX Euler derivative, rad/s.
   double pitch = 0.0;
   double yaw = 0.0;
-  double yaw_total = 0.0;
-  double yaw_total_last = 0.0;
 };
 
-constexpr std::array<std::pair<JumpPhase, const double>, 3> jumpLengthDes = {
-    {{JumpPhase::LEG_RETRACTION, 0.11}, {JumpPhase::JUMP_UP, 0.34}, {JumpPhase::OFF_GROUND, 0.11}}};
 } // namespace rm_chassis_controllers

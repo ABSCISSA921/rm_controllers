@@ -21,6 +21,7 @@ class ModeBase
 public:
   explicit ModeBase(BipedalControllerInterface *controller_) : controller(controller_) {}
   virtual void execute(const ros::Time &time, const ros::Duration &period) = 0;
+  virtual void reset() {}
   virtual const char *name() const = 0;
   virtual ~ModeBase() = default;
   void updateUnstick(const bool &left_unstick, const bool &right_unstick);
