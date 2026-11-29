@@ -137,6 +137,10 @@ protected:
   NormalFeedback &feedback() { return controller_.normal_feedback_; }
   Config &config() { return controller_.lqr_config_; }
   JumpParams& jumpParams() { return controller_.action_params_.jump; }
+  bool configureJump(ros::NodeHandle& nh)
+  {
+    return controller_.setupJumpParams(nh);
+  }
   bool configureContactObservation()
   {
     ros::NodeHandle nh("~contact_installation");
@@ -797,6 +801,89 @@ TEST_F(BipedalObservationTest, JumpUsesOneVelocityUpdateAndPositionIntegralMatch
   EXPECT_NEAR(normal_->jumpDecision().v_ref, 1.5, 1e-12);
 }
 
+TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPids)
+{
+  ros::NodeHandle nh("~preload_configuration");
+  nh.setParam("jump/enabled", true);
+  nh.setParam("jump/preload_length", .16);
+  nh.setParam("jump/tuck_length", .12);
+  ASSERT_TRUE(configureJump(nh));
+  EXPECT_DOUBLE_EQ(jumpParams().preload_length, .16);
+  EXPECT_DOUBLE_EQ(jumpParams().tuck_length, .12);
+
+  ros::NodeHandle left(nh, "pid_left_leg"), right(nh, "pid_right_leg");
+  left.setParam("p", 300.);
+  left.setParam("i", 40.);
+  left.setParam("d", 5.);
+  right.setParam("p", 600.);
+  right.setParam("i", 90.);
+  right.setParam("d", 12.);
+  for (auto* leg_nh : { &left, &right })
+  {
+    leg_nh->setParam("i_clamp_max", 10.);
+    leg_nh->setParam("i_clamp_min", -10.);
+    leg_nh->setParam("antiwindup", true);
+  }
+  ASSERT_TRUE(leg_l_.init(left));
+  ASSERT_TRUE(leg_r_.init(right));
+  jumpLengths(.17, .18);
+  observe(10.);
+  execute();
+
+  // PRELOAD must retain each Normal PID's integral and use that side's configured P/I/D.
+  leg_l_.reset(0., .02);
+  leg_r_.reset(0., .03);
+  state().dlength << .02, -.03;
+  jump();
+  observe(10.001);
+  execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  const double left_pid = 300. * (-.01) + 40. * (.02 - .01 * .001) + 5. * (-.02);
+  const double right_pid = 600. * (-.02) + 90. * (.03 - .02 * .001) + 12. * .03;
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), JumpParams::kSupportBias + left_pid, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), JumpParams::kSupportBias + right_pid, 1e-8);
+
+  // A changed posture must update Decision before the same-cycle PID evaluation.
+  state().pitch = .25;
+  observe(10.002);
+  execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  EXPECT_GT(normal_->jumpDecision().length_ref.minCoeff(), .17);
+  for (int side = 0; side < 2; ++side)
+  {
+    double p_error, i_error, d_error;
+    (side == LEFT ? leg_l_ : leg_r_).getCurrentPIDErrors(&p_error, &i_error, &d_error);
+    EXPECT_NEAR(p_error, normal_->jumpDecision().length_ref[side] - state().length[side], 1e-12);
+  }
+
+  // Changing the same PID instances immediately changes the next PRELOAD output.
+  leg_l_.setGains(0., 0., 0., 10., -10.);
+  leg_r_.setGains(0., 0., 0., 10., -10.);
+  observe(10.003);
+  execute();
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), JumpParams::kSupportBias, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), JumpParams::kSupportBias, 1e-8);
+}
+
+TEST_F(BipedalObservationTest, PreloadPostureRoutingUsesCurrentReferenceOnEntry)
+{
+  legCommand(.30);
+  jumpLengths(.30, .30);
+  state().pitch = .45;
+  observe(10.);
+  execute();
+  ASSERT_EQ(controller_.getBalanceMode(), NORMAL);
+
+  // The current PRELOAD target is at most 0.20 m, so short-leg protection applies immediately.
+  jump();
+  observe(10.001);
+  execute();
+  EXPECT_EQ(controller_.getBalanceMode(), PROTECT);
+  EXPECT_FALSE(normal_->jumpDecision().active);
+  for (double command : commands_)
+    EXPECT_DOUBLE_EQ(command, 0.);
+}
+
 TEST_F(BipedalObservationTest, RecoveryInterruptsJumpAndHeldLevelDoesNotReplayOnReentry)
 {
   jumpLengths(.12, .12); observe(10.); execute();
@@ -896,7 +983,7 @@ TEST_F(BipedalObservationTest, AirborneWorldSwingCompensatesBodyPitchWithoutRoll
 TEST_F(BipedalObservationTest, PreloadTimeoutCancelsSafelyToStabilizeAndIdles)
 {
   jumpParams().preload_tilt_wait_max = 0.05;
-  jumpLengths(.15, .15);  // Far from 0.12 tuck_length so READY never fires.
+  jumpLengths(.15, .15);  // Far from 0.12 preload_length so READY never fires.
   observe(10.); execute(); jump();
   for (int k = 1; k <= 50; ++k) { observe(10. + k * .001); execute(); }
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);

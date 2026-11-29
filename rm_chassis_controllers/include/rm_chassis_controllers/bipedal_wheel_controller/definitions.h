@@ -79,8 +79,8 @@ struct JumpParams
   bool enabled{ false };
   double cooldown{ 2.0 };
 
-  // Takeoff (9)
-  double thrust_force{ 350.0 }, thrust_length{ 0.25 };
+  // Takeoff (10)
+  double preload_length{ 0.12 }, thrust_force{ 350.0 }, thrust_length{ 0.25 };
   double drive_kp{ 28.0 }, drive_kd{ 3.5 }, drive_pitch_target{ 0.08 }, drive_rate_target{ 0.35 };
   double theta_eq_launch_max{ 0.11 }, preload_tilt_wait_max{ 0.80 }, cone_exit_angle{ 0.27 };
 

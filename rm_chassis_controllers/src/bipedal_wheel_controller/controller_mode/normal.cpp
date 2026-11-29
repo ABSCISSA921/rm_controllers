@@ -109,7 +109,7 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   cmd.request = controller->jumpCmd_;
   cmd.ready = controller->complete_stand_;
   cmd.blocked = down_stair || automatic_stair || requested_mode != NORMAL;
-  cmd.ground_allowed = postureMode(state, was_active ? decision_.length_ref.minCoeff() : ordinary_length) == NORMAL;
+  cmd.ground_allowed = postureMode(state, ordinary_length) == NORMAL;
   cmd.velocity = command.x;
   cmd.yaw_rate = command.z;
   cmd.ordinary_length = ordinary_length;
@@ -156,7 +156,7 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
     }
   }
 
-  length_reference_.setConstant(ordinary_length);
+  length_reference_ = decision_.length_ref;
   if (requested_mode == NORMAL)
   {
     if (!decision_.active || decision_.ground_control)
@@ -195,6 +195,16 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
       feedback.reference[i] = equilibrium[i];
     const Input4 lqr_u = feedforward - gain * (state.x - feedback.reference);
 
+    if (decision_.phase == JumpPhase::PRELOAD)
+    {
+      for (int side = 0; side < 2; ++side)
+      {
+        cmd.preload_pid_force[side] =
+            legs_[side]->computeCommand(decision_.length_ref[side] - state.length[side], -state.dlength[side], period);
+        clamp(cmd.preload_pid_force[side], -150., 150.);
+      }
+    }
+
     if (decision_.phase == JumpPhase::AIRBORNE)
     {
       roll_->reset();
@@ -217,8 +227,7 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
       spring_forces[side] = controller->f_spring_force(state.length[side]);
     }
 
-    const JumpStateMachine::Output out = jump_.computeCommand(state, cmd, lqr_u, jacobians, spring_forces);
-    length_reference_ = out.length_ref;
+    const JumpStateMachine::Output out = jump_.computeCommand(state, cmd, decision_, lqr_u, jacobians, spring_forces);
     joints_[0]->setCommand(out.leg_tau[0]);
     joints_[1]->setCommand(out.leg_tau[1]);
     joints_[2]->setCommand(out.leg_tau[2]);

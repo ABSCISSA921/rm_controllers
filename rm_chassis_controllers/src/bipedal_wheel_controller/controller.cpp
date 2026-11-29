@@ -355,6 +355,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
   nh.param("enabled", params.enabled, params.enabled);
   const std::pair<const char*, double*> fields[] = {
     { "cooldown", &params.cooldown },
+    { "preload_length", &params.preload_length },
     { "thrust_force", &params.thrust_force },
     { "thrust_length", &params.thrust_length },
     { "drive_kp", &params.drive_kp },
