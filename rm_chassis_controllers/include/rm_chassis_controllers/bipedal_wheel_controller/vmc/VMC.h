@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <Eigen/Core>
 
 namespace rm_chassis_controllers
 {
@@ -19,16 +20,10 @@ struct LegSpd
   double dTheta;  // Leg angle rate
 };
 
-struct LegForce
-{
-  double F;   // Force along leg length (radial)
-  double Tp;  // Torque/Force corresponding to leg angle (tangential)
-};
-
 class VMC
 {
 public:
-  explicit VMC(double l1, double l2, double l5 = 0) : l1_(l1), l2_(l2), l3_(l2), l4_(l1), l5_(l5) {};
+  explicit VMC(double l1, double l2, double l5 = 0) : l1_(l1), l2_(l2), l3_(l2), l4_(l1), l5_(l5){};
   ~VMC() = default;
 
   /**
@@ -40,7 +35,7 @@ public:
    * @param phi1 The first joint angle (e.g., hip/thigh joint).
    * @param phi4 The second joint angle (e.g., knee/calf joint), possibly relative or absolute depending on mechanism.
    */
-  void leg_pos(double phi1, double phi4);
+  void legPos(double phi1, double phi4);
 
   /**
    * @brief Calculate the leg velocity (length rate and angle rate) based on joint velocities.
@@ -51,7 +46,10 @@ public:
    * @param dphi1 Velocity of the first joint.
    * @param dphi4 Velocity of the second joint.
    */
-  void leg_spd(double dphi1, double dphi4);
+  void legSpd(double dphi1, double dphi4);
+
+  // The next sample initializes this leg's speed filter.
+  void resetSpeedFilter();
 
   /**
    * @brief Convert Cartesian forces/torques to joint torques.
@@ -59,23 +57,16 @@ public:
    * This function maps forces acting on the leg end-effector (in polar space)
    * to the required joint torques using the transpose of the Jacobian.
    *
-   * @param F  Force along the leg length (radial force).
-   * @param Tp Torque/Force corresponding to the leg angle (tangential force/torque).
-   * @param T  Output array where T[0] is the torque for joint 1 and T[1] is the torque for joint 2.
+   * @param force Force along the leg length (radial force).
+   * @param swing_torque Torque corresponding to the leg angle.
+   * @param torques Output array in joint order.
    */
-  void leg_conv(double F, double Tp, double T[2]);
+  void legConv(double force, double swing_torque, double torques[2]);
 
-  /**
-   * @brief Convert joint torques back to Cartesian/Virtual forces.
-   *
-   * This function performs the inverse mapping of leg_conv, converting the torques
-   * applied at the joints (T1, T2) into the equivalent virtual forces acting on
-   * the leg end-effector in polar coordinates, and updates the internal force state.
-   *
-   * @param T1 Torque applied to the first joint (e.g., hip/thigh).
-   * @param T2 Torque applied to the second joint (e.g., knee/calf).
-   */
-  void leg_conv_t(double T1, double T2);
+  const Eigen::Matrix2d& jacobian() const
+  {
+    return jacobian_;
+  }
 
   /**
    * @brief Calculate and update the internal Jacobian matrix of the leg mechanism.
@@ -87,7 +78,7 @@ public:
    * @param phi1 Current position of the first joint.
    * @param phi4 Current position of the second joint.
    */
-  void calc_jacobian(double phi1, double phi4);
+  void calcJacobian(double phi1, double phi4);
 
   inline double getL1() const
   {
@@ -117,30 +108,12 @@ public:
   {
     return spd_;
   }
-  inline const LegForce getForceReal() const
-  {
-    return force_real_;
-  }
 
 private:
-  /**
-   * @brief Calculate the Jacobian matrix of the leg mechanism.
-   *
-   * The Jacobian J relates joint velocities to end-effector velocities:
-   * [v_L; v_phi] = J * [dphi1; dphi4]
-   *
-   * @param phi1 Current position of the first joint.
-   * @param phi4 Current position of the second joint.
-   * @param J    Output 2x2 Jacobian matrix.
-   */
-  void calc_jacobian(double phi1, double phi4, double J[2][2]);
-
-  double J_[2][2];
-  double phi1_, phi4_;
-  double dphi1_, dphi4_;
+  Eigen::Matrix2d jacobian_{ Eigen::Matrix2d::Zero() };
   LegPos pos_;
-  LegSpd spd_;
-  LegForce force_real_;
+  LegSpd spd_{};
+  bool speed_filter_initialized_{ false };
 
   double l1_, l2_, l3_, l4_, l5_;
 };

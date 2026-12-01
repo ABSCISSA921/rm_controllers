@@ -86,9 +86,9 @@ void VMCController::update(const ros::Time& time, const ros::Duration& period)
   // five link vmc
   thigh_angle = jointThigh_.getPosition() + M_PI;
   knee_angle = jointKnee_.getPosition();
-  vmcPtr_->calc_jacobian(thigh_angle, knee_angle);
-  vmcPtr_->leg_pos(thigh_angle, knee_angle);
-  vmcPtr_->leg_spd(jointThigh_.getVelocity(), jointKnee_.getVelocity());
+  vmcPtr_->calcJacobian(thigh_angle, knee_angle);
+  vmcPtr_->legPos(thigh_angle, knee_angle);
+  vmcPtr_->legSpd(jointThigh_.getVelocity(), jointKnee_.getVelocity());
 
   const auto& leg_pos = vmcPtr_->getPos();
   const auto& leg_spd = vmcPtr_->getSpd();
@@ -129,7 +129,7 @@ void VMCController::update(const ros::Time& time, const ros::Duration& period)
     effortCmd[1] = pidAngle_.computeCommand(angle_error, period);
   }
 
-  vmcPtr_->leg_conv(effortCmd[0], effortCmd[1], jointCmd);
+  vmcPtr_->legConv(effortCmd[0], effortCmd[1], jointCmd);
   std_msgs::Float64MultiArray state;
   state.data.push_back(thigh_angle);
   state.data.push_back(knee_angle);

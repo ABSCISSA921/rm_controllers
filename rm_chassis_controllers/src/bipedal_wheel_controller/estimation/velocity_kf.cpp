@@ -17,7 +17,7 @@ void VelocityKalmanFilter::reset()
   initialized_ = false;
 }
 
-void VelocityKalmanFilter::update(const Input& input, Output& output)
+VelocityKalmanFilter::Output VelocityKalmanFilter::update(const Input& input)
 {
   const Eigen::Vector3d point_velocity =
       input.rotation_world_base *
@@ -28,8 +28,8 @@ void VelocityKalmanFilter::update(const Input& input, Output& output)
   const Eigen::Vector3d acceleration =
       input.rotation_world_base * input.specific_force_base + Eigen::Vector3d(0., 0., -9.81);
   const double point_forward = forward.dot(point_velocity), point_lateral = lateral.dot(point_velocity);
-  const double base_point = forward.dot(input.rotation_world_base *
-                                       input.angular_velocity_base.cross(input.imu_position_base));
+  const double base_point =
+      forward.dot(input.rotation_world_base * input.angular_velocity_base.cross(input.imu_position_base));
 
   const double turning_acceleration = input.yaw_rate * (point_lateral + input.wheel_lateral_velocity);
   const Eigen::Vector2d raw(input.kinematic_velocity + point_forward, forward.dot(acceleration) + turning_acceleration);
@@ -72,15 +72,12 @@ void VelocityKalmanFilter::update(const Input& input, Output& output)
     covariance =
         residual * predicted_covariance * residual.transpose() + gain * measurement_covariance * gain.transpose();
   }
-  const double velocity = state[0] - point_filtered;
-
-  output.velocity = velocity;
-  output.base_velocity = state[0] - base_point_filtered;
   state_ = state;
   covariance_ = covariance;
   observation_ = observation;
   point_velocity_filtered_ = point_filtered;
   base_point_velocity_filtered_ = base_point_filtered;
   initialized_ = true;
+  return { state[0] - point_filtered, state[0] - base_point_filtered };
 }
 }  // namespace rm_chassis_controllers

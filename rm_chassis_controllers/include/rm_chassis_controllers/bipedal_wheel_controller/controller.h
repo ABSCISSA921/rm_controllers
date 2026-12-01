@@ -23,6 +23,7 @@
 #include <dynamic_reconfigure/server.h>
 #include <rm_chassis_controllers/LQRWeightConfig.h>
 #include "bipedal_wheel_controller/dynamics/model10.h"
+#include "bipedal_wheel_controller/estimation/attitude_estimator.h"
 #include "bipedal_wheel_controller/estimation/velocity_kf.h"
 #include "rm_chassis_controllers/chassis_base.h"
 
@@ -30,31 +31,25 @@
 #include "bipedal_wheel_controller/definitions.h"
 #include "bipedal_wheel_controller/controller_mode/mode_manager.h"
 #include "bipedal_wheel_controller/vmc/VMC.h"
-#include "bipedal_wheel_controller/controller_interface.h"
 
 namespace rm_chassis_controllers
 {
 using Eigen::Matrix;
 
 class BipedalController : public ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
-                                             hardware_interface::EffortJointInterface>,
-                          public BipedalControllerInterface
+                                             hardware_interface::EffortJointInterface>
 {
 public:
   BipedalController() = default;
-  const Config& getLqrConfig() const override
+  const Config& getLqrConfig() const
   {
     return lqr_config_;
   }
-  NormalFeedback& getNormalFeedback() override
-  {
-    return normal_feedback_;
-  }
-  const ControlParams& getActionParams() const override
+  const ControlParams& getActionParams() const
   {
     return action_params_;
   }
-  int getBalanceMode() const override
+  int getBalanceMode() const
   {
     return balance_mode_;
   }
@@ -62,95 +57,73 @@ public:
   void moveJoint(const ros::Time& time, const ros::Duration& period) override;
   void starting(const ros::Time& time) override;
   void stopping(const ros::Time& time) override;
-  // BipedalControllerInterface implementations
-  bool getOverturn() const override
+  bool getOverturn() const
   {
     return overturn_;
   }
-  bool getStateChange() const override
+  bool getStateChange() const
   {
     return balance_state_changed_;
   }
-  bool getCompleteStand() const override
+  bool getCompleteStand() const
   {
     return complete_stand_;
   }
-  const std::shared_ptr<ModelParams>& getModelParams() const override
+  const std::shared_ptr<ModelParams>& getModelParams() const
   {
     return model_params_;
   }
-  const std::shared_ptr<LegStateThresholdParams>& getLegThresholdParams() const override
+  const std::shared_ptr<LegStateThresholdParams>& getLegThresholdParams() const
   {
     return leg_threshold_params_;
   }
-  const std::shared_ptr<ChassisGeometryParams>& getChassisGeometryParams() const override
+  const std::shared_ptr<ChassisGeometryParams>& getChassisGeometryParams() const
   {
     return chassis_geometry_params_;
   }
-  double getLegCmd() const override
-  {
-    return legCmd_;
-  }
-  double getJumpCmd() const override
-  {
-    return jumpCmd_;
-  }
-  int getBaseState() const override
+  int getBaseState() const
   {
     return state_;
   }
-  inline double getDefaultLegLength() const override
-  {
-    return default_leg_length_;
-  }
-  geometry_msgs::Vector3 getVelCmd() override
+  geometry_msgs::Vector3 getVelCmd() const
   {
     return vel_cmd_;
   }
-  inline const ChassisState& getChassisState() override
+  const ChassisState& getChassisState() const
   {
     return chassis_state_;
   };
-  inline LegState& getLegState(Side side) override
+  const LegState& getLegState(Side side) const
   {
     return leg_state_[side];
   };
-  inline bool getDown5cmStairFlag() const override
-  {
-    return down_5cm_stair_flag_.load(std::memory_order_acquire);
-  }
-  inline void setDown5cmStairFlag(bool flag) override
-  {
-    down_5cm_stair_flag_.store(flag, std::memory_order_release);
-  }
-  inline void setStateChange(bool state) override
+  inline void setStateChange(bool state)
   {
     balance_state_changed_ = state;
   }
-  inline void setCompleteStand(bool state) override
+  inline void setCompleteStand(bool state)
   {
     complete_stand_ = state;
   }
-  void setJumpCmd(bool cmd) override
-  {
-    jumpCmd_ = cmd;
-  }
-  void setMode(int mode) override
+  void setMode(int mode)
   {
     balance_mode_ = mode;
   }
-  inline void clearRecoveryFlag() override
+  inline void clearRecoveryFlag()
   {
     overturn_ = false;
   }
-  double f_spring_force(double L0) override;
-  void pubState() override;
-  void pubLegLenStatus(const bool& upstair_flag) override;
-  void setRecoveryLegSpdTurnback(bool recovery_leg_spd_turnback) override
+  double getWheelVelocity(Side side) const
+  {
+    return joint_handles_[4 + side]->getVelocity();
+  }
+  double springForce(double L0);
+  void pubLegLenStatus(const bool& upstair_flag);
+  void setRecoveryLegSpdTurnback(bool recovery_leg_spd_turnback)
   {
     recovery_leg_spd_turnback_ = recovery_leg_spd_turnback;
   }
-  bool getRecoveryLegSpdTurnback() const override
+  bool getRecoveryLegSpdTurnback() const
   {
     return recovery_leg_spd_turnback_.load(std::memory_order_acquire);
   }
@@ -168,12 +141,15 @@ private:
   void updateVirtualLegs(const Joint6& position, const Joint6& velocity);
   void updateChassisState();
   void updateBaseObservation();
+  void pubState();
   void publishMode();
   void publishCompatibilityStatus(const ros::Time& time);
   ControlParams action_params_;
+  AttitudeEstimator attitude_estimator_;
   VelocityKalmanFilter velocity_kf_;
   Eigen::Matrix3d rotation_world_base_{ Eigen::Matrix3d::Identity() };
   Eigen::Vector3d imu_position_base_{ Eigen::Vector3d::Zero() }, hip_midpoint_base_{ Eigen::Vector3d::Zero() };
+  void setupAttitudeEstimator(ros::NodeHandle& controller_nh);
   void setupVelocityEstimator(ros::NodeHandle& controller_nh);
   void updateGroundVelocity();
   void integrateVelocity();
@@ -190,7 +166,6 @@ private:
   std::unique_ptr<dynamic_reconfigure::Server<LQRWeightConfig>> lqr_server_;
   bool setupModelParams(ros::NodeHandle& controller_nh);
   bool setupThresholdParams(ros::NodeHandle& controller_nh);
-  bool setupSpringParams(ros::NodeHandle& controller_nh);
   bool setupChassisGeometryParams(ros::NodeHandle& controller_nh);
   void triggerDown5cmStairAction()
   {
@@ -200,7 +175,6 @@ private:
   geometry_msgs::Twist odometry() override;
 
   std::shared_ptr<ModelParams> model_params_;
-  std::shared_ptr<SpringParams> spring_params_;
   std::shared_ptr<ChassisGeometryParams> chassis_geometry_params_;
   std::shared_ptr<LegStateThresholdParams> leg_threshold_params_;
 
@@ -218,7 +192,7 @@ private:
   std::atomic<bool> recovery_leg_spd_turnback_{ false };
 
   // handles
-  hardware_interface::ImuSensorHandle imu_handle_, gimbal_imu_handle_;
+  hardware_interface::ImuSensorHandle imu_handle_;
   hardware_interface::JointHandle left_wheel_joint_handle_, right_wheel_joint_handle_;
   hardware_interface::JointHandle left_hip_joint_handle_, left_knee_joint_handle_, right_hip_joint_handle_,
       right_knee_joint_handle_;

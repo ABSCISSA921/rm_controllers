@@ -17,7 +17,7 @@ public:
     double acceleration_stddev{ 0.5 };                                      // m/s^2
     double velocity_filter_tau{ 0.002 }, acceleration_filter_tau{ 0.001 };  // s
     double velocity_residual_threshold{ 0.12 };                             // m/s, before measurement assimilation
-    double velocity_noise_multiplier{ 25. }; 
+    double velocity_noise_multiplier{ 25. };
   };
 
   struct Input
@@ -39,7 +39,7 @@ public:
 
   void configure(const Params& params);
   void reset();
-  void update(const Input& input, Output& output);
+  Output update(const Input& input);
 
 private:
   Params params_;

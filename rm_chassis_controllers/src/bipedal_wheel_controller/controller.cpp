@@ -23,7 +23,6 @@ bool BipedalController::init(hardware_interface::RobotHW* robot_hw, ros::NodeHan
   ChassisBase::init(robot_hw, root_nh, controller_nh);
 
   imu_handle_ = robot_hw->get<hardware_interface::ImuSensorInterface>()->getHandle("base_imu");
-  //  gimbal_imu_handle_ = robot_hw->get<hardware_interface::ImuSensorInterface>()->getHandle("gimbal_imu");
   const std::pair<const char*, hardware_interface::JointHandle*> table[] = {
     { "left_hip_joint", &left_hip_joint_handle_ },     { "left_knee_joint", &left_knee_joint_handle_ },
     { "right_hip_joint", &right_hip_joint_handle_ },   { "right_knee_joint", &right_knee_joint_handle_ },
@@ -42,19 +41,21 @@ bool BipedalController::init(hardware_interface::RobotHW* robot_hw, ros::NodeHan
     return false;
   }
 
-  mode_manager_ = std::make_shared<ModeManager>(this, controller_nh, joint_handles_);
+  mode_manager_ = std::make_shared<ModeManager>(this, controller_nh);
 
-  auto legCmdCallback = [this](const rm_msgs::LegCmd::ConstPtr& msg) {
+  auto leg_cmd_callback = [this](const rm_msgs::LegCmd::ConstPtr& msg) {
     LegSetpoint command;
     command.length = msg->leg_length;
     command.jump = msg->jump;
     command.received = ros::Time::now();
     leg_setpoint_buffer_.writeFromNonRT(command);
   };
-  auto recoveryLegSpdTurnbackCb = [this](const std_msgs::Bool::ConstPtr& msg) { setRecoveryLegSpdTurnback(msg->data); };
-  leg_cmd_sub_ = controller_nh.subscribe<rm_msgs::LegCmd>("/leg_cmd", 5, legCmdCallback);
+  auto recovery_leg_spd_turnback_cb = [this](const std_msgs::Bool::ConstPtr& msg) {
+    setRecoveryLegSpdTurnback(msg->data);
+  };
+  leg_cmd_sub_ = controller_nh.subscribe<rm_msgs::LegCmd>("/leg_cmd", 5, leg_cmd_callback);
   recovery_leg_spd_turnback_sub_ =
-      controller_nh.subscribe<std_msgs::Bool>("/recovery_leg_spd_turnback", 1, recoveryLegSpdTurnbackCb);
+      controller_nh.subscribe<std_msgs::Bool>("/recovery_leg_spd_turnback", 1, recovery_leg_spd_turnback_cb);
   unstick_pub_ = controller_nh.advertise<std_msgs::Bool>("unstick", 1);
   upstair_status_pub_ = controller_nh.advertise<rm_msgs::LeggedUpstairStatus>("upstair_status", 1);
 
@@ -113,8 +114,8 @@ void BipedalController::moveJoint(const ros::Time& time, const ros::Duration& pe
     jumpCmd_ = leg_setpoint.jump;
     last_leg_setpoint_ = leg_setpoint.received;
   }
-  updateEstimation(time);
   chassis_state_.dt = period.toSec();
+  updateEstimation(time);
   updateChassisState();
   mode_manager_->route();
   publishMode();  // Report the mode selected for this cycle, before execute() can request the next one.
@@ -124,15 +125,15 @@ void BipedalController::moveJoint(const ros::Time& time, const ros::Duration& pe
     normal_feedback_.reference_valid = false;
     integrateVelocity();  // Mechanical modes use the current kinematic speed.
   }
+  const Joint6 commands = mode_manager_->getModeImpl()->execute(time, period);
   if (state_ == rm_msgs::ChassisCmd::FALLEN)
   {
-    mode_manager_->getModeImpl()->execute(time, period);
-    setJointCommands(joint_handles_, { 0, 0, { 0., 0. } }, { 0, 0, { 0., 0. } });
+    setJointCommands(joint_handles_, Joint6::Zero());
     if (status_due)
       publishCompatibilityStatus(time);
     return;
   }
-  mode_manager_->getModeImpl()->execute(time, period);
+  setJointCommands(joint_handles_, commands);
   if (status_due)
     publishCompatibilityStatus(time);
   pubState();
@@ -160,37 +161,48 @@ void BipedalController::updateEstimation(const ros::Time& time)
     const auto& mounting = imu_to_base.transform.rotation;
     const tf2::Quaternion world_imu(measured.x(), measured.y(), measured.z(), measured.w());
     const tf2::Quaternion base_imu(mounting.x, mounting.y, mounting.z, mounting.w);
-    const tf2::Transform world_base = tf2::Transform(world_imu) * tf2::Transform(base_imu).inverse();
+    const tf2::Quaternion measured_world_base_q = world_imu * base_imu.inverse();
     const tf2::Matrix3x3 base_imu_basis(base_imu);
     const tf2::Vector3 angular = base_imu_basis * tf2::Vector3(gyro.x(), gyro.y(), gyro.z());
     const tf2::Vector3 acceleration =
         base_imu_basis * tf2::Vector3(specific_force.x(), specific_force.y(), specific_force.z());
-    geometry_msgs::Quaternion orientation = tf2::toMsg(world_base.getRotation());
+    const auto& translation = imu_to_base.transform.translation;
+    imu_position_base_ << translation.x, translation.y, translation.z;
+
+    AttitudeEstimator::Input attitude_input;
+    attitude_input.measured_world_base = Eigen::Quaterniond(measured_world_base_q.w(), measured_world_base_q.x(),
+                                                            measured_world_base_q.y(), measured_world_base_q.z());
+    attitude_input.angular_velocity_base << angular.x(), angular.y(), angular.z();
+    attitude_input.specific_force_base << acceleration.x(), acceleration.y(), acceleration.z();
+    attitude_input.imu_position_base = imu_position_base_;
+    attitude_input.gravity = lqr_config_.model.g;
+    attitude_input.dt = chassis_state_.dt;
+    const Eigen::Quaterniond estimated = attitude_estimator_.update(attitude_input);
+
+    geometry_msgs::Quaternion orientation;
+    orientation.x = estimated.x();
+    orientation.y = estimated.y();
+    orientation.z = estimated.z();
+    orientation.w = estimated.w();
     auto& state = chassis_state_;
     quatToRPY(orientation, state.roll, state.pitch, state.yaw);
-    const tf2::Vector3 z_world = tf2::quatRotate(world_base.getRotation(), tf2::Vector3(0., 0., 1.));
-    const tf2::Vector3 gravity_body = tf2::quatRotate(world_base.getRotation().inverse(), tf2::Vector3(0., 0., 1.));
+    rotation_world_base_ = estimated.toRotationMatrix();
+    const Eigen::Vector3d gravity_body = rotation_world_base_.row(2).transpose();
     state.recovery_pitch = std::atan2(-gravity_body.x(), gravity_body.z());
     state.recovery_roll = std::atan2(gravity_body.y(), std::hypot(gravity_body.x(), gravity_body.z()));
-    state.upright_z = z_world.z();
+    state.upright_z = rotation_world_base_(2, 2);
     state.angular_vel.x = angular.x();
     state.angular_vel.y = angular.y();
     state.angular_vel.z = angular.z();
     state.linear_acc.x = acceleration.x();
     state.linear_acc.y = acceleration.y();
     state.linear_acc.z = acceleration.z();
-    const auto& rotation = world_base.getBasis();
-    for (int row = 0; row < 3; ++row)
-      for (int col = 0; col < 3; ++col)
-        rotation_world_base_(row, col) = rotation[row][col];
-    overturn_ = (std::abs(state.pitch) > .65 || std::abs(state.roll) > .8) && z_world.z() < 0.;
-    const auto& translation = imu_to_base.transform.translation;
-    imu_position_base_ << translation.x, translation.y, translation.z;
+    overturn_ = (std::abs(state.pitch) > .65 || std::abs(state.roll) > .8) && state.upright_z < 0.;
   }
   catch (tf2::TransformException& ex)
   {
     ROS_WARN_ONCE("%s", ex.what());
-    setJointCommands(joint_handles_, { 0, 0, { 0., 0. } }, { 0, 0, { 0., 0. } });
+    setJointCommands(joint_handles_, Joint6::Zero());
     return;
   }
   updateVirtualLegs(position, velocity);
@@ -202,9 +214,9 @@ void BipedalController::updateVirtualLegs(const Joint6& position, const Joint6& 
   {
     const double hip = position[2 * side] + M_PI, knee = position[2 * side + 1];
     auto& vmc = *leg_state_[side].vmc;
-    vmc.calc_jacobian(hip, knee);
-    vmc.leg_pos(hip, knee);
-    vmc.leg_spd(velocity[2 * side], velocity[2 * side + 1]);
+    vmc.calcJacobian(hip, knee);
+    vmc.legPos(hip, knee);
+    vmc.legSpd(velocity[2 * side], velocity[2 * side + 1]);
   }
 }
 
@@ -314,7 +326,10 @@ void BipedalController::pubState()
 void BipedalController::starting(const ros::Time& time)
 {
   normal_feedback_ = NormalFeedback{};
+  attitude_estimator_.reset();
   velocity_kf_.reset();
+  for (auto& leg : leg_state_)
+    leg.vmc->resetSpeedFilter();
   balance_mode_ = SIT_DOWN;
   state_ = rm_msgs::ChassisCmd::FALLEN;
   complete_stand_ = overturn_ = false;
@@ -331,11 +346,12 @@ void BipedalController::starting(const ros::Time& time)
 
 void BipedalController::stopping(const ros::Time& time)
 {
+  attitude_estimator_.reset();
   velocity_kf_.reset();
   normal_feedback_ = NormalFeedback{};
   balance_mode_ = BalanceMode::SIT_DOWN;
   setStateChange(false);
-  setJointCommands(joint_handles_, { 0, 0, { 0., 0. } }, { 0, 0, { 0., 0. } });
+  setJointCommands(joint_handles_, Joint6::Zero());
 
   ROS_INFO("[balance] Controller Stop");
 }
@@ -358,14 +374,16 @@ bool BipedalController::setupParams(ros::NodeHandle& controller_nh)
     }
   model_params_ = std::make_shared<ModelParams>();
   leg_threshold_params_ = std::make_shared<LegStateThresholdParams>();
-  spring_params_ = std::make_shared<SpringParams>();
   chassis_geometry_params_ = std::make_shared<ChassisGeometryParams>();
 
-  if (!setupModelParams(controller_nh) || !setupThresholdParams(controller_nh) || !setupSpringParams(controller_nh) ||
+  if (!setupModelParams(controller_nh) || !setupThresholdParams(controller_nh) ||
       !setupChassisGeometryParams(controller_nh))
     return false;
   setupVelocityEstimator(controller_nh);
-  return setupLQR(controller_nh);
+  if (!setupLQR(controller_nh))
+    return false;
+  setupAttitudeEstimator(controller_nh);
+  return true;
 }
 
 bool BipedalController::setupModelParams(ros::NodeHandle& controller_nh)
@@ -400,20 +418,14 @@ bool BipedalController::setupModelParams(ros::NodeHandle& controller_nh)
 
 bool BipedalController::setupChassisGeometryParams(ros::NodeHandle& controller_nh)
 {
-  const std::pair<const char*, double*> tbl[] = { { "wheel_track", &chassis_geometry_params_->wheel_track },
-                                                  { "chassis_high", &chassis_geometry_params_->chassis_height } };
-
-  for (const auto& e : tbl)
-    if (!controller_nh.getParam(e.first, *e.second))
-    {
-      ROS_ERROR("Param %s not given (namespace: %s)", e.first, controller_nh.getNamespace().c_str());
-      return false;
-    }
-
+  if (!controller_nh.getParam("wheel_track", chassis_geometry_params_->wheel_track))
+  {
+    ROS_ERROR("Param wheel_track not given (namespace: %s)", controller_nh.getNamespace().c_str());
+    return false;
+  }
   return true;
 }
 
-// [will unused]
 bool BipedalController::setupThresholdParams(ros::NodeHandle& controller_nh)
 {
   const std::pair<const char*, double*> tbl[] = {
@@ -427,27 +439,8 @@ bool BipedalController::setupThresholdParams(ros::NodeHandle& controller_nh)
     { "upstair_exit_length_threshold", &leg_threshold_params_->upstair_exit_length_threshold },
     { "upstair_des_theta", &leg_threshold_params_->upstair_des_theta },
     { "upstair_des_length", &leg_threshold_params_->upstair_des_length },
-    { "unstick_threshold", &leg_threshold_params_->unstick_threshold },
     { "arrive_time_threshold", &leg_threshold_params_->arrive_time_threshold }
   };
-  for (const auto& e : tbl)
-    if (!controller_nh.getParam(e.first, *e.second))
-    {
-      ROS_ERROR("Param %s not given (namespace: %s)", e.first, controller_nh.getNamespace().c_str());
-      return false;
-    }
-  return true;
-}
-
-bool BipedalController::setupSpringParams(ros::NodeHandle& controller_nh)
-{
-  const std::pair<const char*, double*> tbl[] = {
-    { "spring_s2", &spring_params_->s2 },
-    { "spring_s3", &spring_params_->s3 },
-    { "spring_alpha_s", &spring_params_->alpha_s },
-    { "spring_force", &spring_params_->f_spring },
-  };
-
   for (const auto& e : tbl)
     if (!controller_nh.getParam(e.first, *e.second))
     {
@@ -485,7 +478,7 @@ void BipedalController::pubLegLenStatus(const bool& upstair_flag)
   upstair_status_pub_.publish(msg);
 }
 
-double BipedalController::f_spring_force(double L0)
+double BipedalController::springForce(double L0)
 {
   return ((2094.45f * L0 - 3091.28f) * L0 + 1408.375f) * L0 - 80.91f;
 }
@@ -498,12 +491,7 @@ void BipedalController::readVirtualLeg(int side, double pitch_rate, double& carr
   const double hip_rate = joint_handles_[2 * side]->getVelocity();
   const double knee_rate = joint_handles_[2 * side + 1]->getVelocity();
   const auto& pos = vmc.getPos();
-  double force_column[2], torque_column[2];
-  vmc.leg_conv(1., 0., force_column);
-  vmc.leg_conv(0., 1., torque_column);
-  Eigen::Matrix2d jacobian;
-  jacobian << force_column[0], force_column[1], torque_column[0], torque_column[1];
-  const Eigen::Vector2d velocity = jacobian * Eigen::Vector2d(hip_rate, knee_rate);
+  const Eigen::Vector2d velocity = vmc.jacobian() * Eigen::Vector2d(hip_rate, knee_rate);
   state.length[side] = pos.L0;
   state.dlength[side] = velocity[0];
   state.x[THETA_L + 2 * side] = pos.theta + state.pitch;
@@ -542,6 +530,7 @@ void BipedalController::observe(double pitch_rate, const Eigen::Vector2d& carrie
 void BipedalController::updateGroundVelocity()
 {
   auto& chassis = chassis_state_;
+  const auto geometry = observeBaseTask(chassis, rotation_world_base_, hip_midpoint_base_, wheel_radius_);
   VelocityKalmanFilter::Input input;
   input.rotation_world_base = rotation_world_base_;
   input.yaw = chassis.yaw;
@@ -549,32 +538,19 @@ void BipedalController::updateGroundVelocity()
   input.specific_force_base << chassis.linear_acc.x, chassis.linear_acc.y, chassis.linear_acc.z;
   input.angular_velocity_base << chassis.angular_vel.x, chassis.angular_vel.y, chassis.angular_vel.z;
   input.imu_position_base = imu_position_base_;
-  input.wheel_midpoint_base = hip_midpoint_base_;
-  input.wheel_midpoint_rate_base.setZero();
-  for (int side = 0; side < 2; ++side)
-  {
-    const double length = chassis.length[side], length_rate = chassis.dlength[side];
-    const double angle = leg_state_[side].vmc->getPos().theta;
-    const double angle_rate = chassis.x[DTHETA_L + 2 * side] - chassis.x[BODY_RATE];
-    const double sine = std::sin(angle), cosine = std::cos(angle);
-    input.wheel_midpoint_base += .5 * Eigen::Vector3d(-length * sine, 0., -length * cosine);
-    input.wheel_midpoint_rate_base += .5 * Eigen::Vector3d(-length_rate * sine - length * cosine * angle_rate, 0.,
-                                                           -length_rate * cosine + length * sine * angle_rate);
-  }
+  input.wheel_midpoint_base = geometry.wheel_midpoint_base;
+  input.wheel_midpoint_rate_base = geometry.wheel_midpoint_rate_base;
   input.kinematic_velocity = chassis.x[V];
-  const auto geometry = observeBaseTask(chassis, rotation_world_base_, hip_midpoint_base_, wheel_radius_);
   input.wheel_lateral_velocity =
       Eigen::Vector3d(-std::sin(chassis.yaw), std::cos(chassis.yaw), 0.).dot(geometry.wheel_velocity_world);
   input.dt = chassis.dt;
-  VelocityKalmanFilter::Output output;
-  velocity_kf_.update(input, output);
+  const auto output = velocity_kf_.update(input);
   // Reconstruct the wheel coordinate with the same instantaneous point velocity
   // used by the leg states and base-task feedback.
   const double base_velocity_offset = geometry.forward_velocity - input.kinematic_velocity;
   chassis.x[V] = output.base_velocity - base_velocity_offset;
   updateBaseObservation();
   chassis.x_vel = output.base_velocity;
-  integrateVelocity();
 }
 
 void BipedalController::integrateVelocity()
@@ -604,6 +580,25 @@ bool getVectorParam(const ros::NodeHandle& nh, const std::string& name, Eigen::M
   return true;
 }
 }  // namespace
+
+void BipedalController::setupAttitudeEstimator(ros::NodeHandle& controller_nh)
+{
+  AttitudeEstimator::Params params;
+  controller_nh.getParam("attitude_estimator/enabled", params.enabled);
+  const std::pair<const char*, double*> parameters[] = {
+    { "attitude_estimator/accel_gain_rate", &params.accel_gain_rate },
+    { "attitude_estimator/accel_error_low", &params.accel_error_low },
+    { "attitude_estimator/accel_error_high", &params.accel_error_high },
+    { "attitude_estimator/yaw_accel_gate_low", &params.yaw_accel_gate_low },
+    { "attitude_estimator/yaw_accel_gate_high", &params.yaw_accel_gate_high },
+    { "attitude_estimator/yaw_accel_filter_tau", &params.yaw_accel_filter_tau }
+  };
+  for (const auto& parameter : parameters)
+    controller_nh.getParam(parameter.first, *parameter.second);
+  if (controller_nh.getParam("attitude_estimator/centripetal_radius_x", params.centripetal_radius_x))
+    params.has_centripetal_radius_x = true;
+  attitude_estimator_.configure(params);
+}
 
 void BipedalController::setupVelocityEstimator(ros::NodeHandle& controller_nh)
 {

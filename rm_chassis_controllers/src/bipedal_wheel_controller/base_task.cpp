@@ -4,17 +4,27 @@
 
 namespace rm_chassis_controllers
 {
+Eigen::Vector3d wheelMidpointBase(const Eigen::Vector2d& lengths, const Eigen::Vector2d& mechanical_angles,
+                                  const Eigen::Vector3d& hip_midpoint_base)
+{
+  Eigen::Vector3d position = hip_midpoint_base;
+  for (int side = 0; side < 2; ++side)
+    position += .5 * Eigen::Vector3d(-lengths[side] * std::sin(mechanical_angles[side]), 0.,
+                                     -lengths[side] * std::cos(mechanical_angles[side]));
+  return position;
+}
+
 BaseTaskObservation observeBaseTask(const ChassisState& state, const Eigen::Matrix3d& rotation_world_base,
                                     const Eigen::Vector3d& hip_midpoint_base, double wheel_radius)
 {
   BaseTaskObservation out;
-  out.wheel_midpoint_base = hip_midpoint_base;
+  const Eigen::Vector2d mechanical_angles(state.x[THETA_L] - state.pitch, state.x[THETA_R] - state.pitch);
+  out.wheel_midpoint_base = wheelMidpointBase(state.length, mechanical_angles, hip_midpoint_base);
   for (int side = 0; side < 2; ++side)
   {
-    const double angle = state.x[THETA_L + 2 * side] - state.pitch;
+    const double angle = mechanical_angles[side];
     const double rate = state.x[DTHETA_L + 2 * side] - state.x[BODY_RATE];
     const double length = state.length[side], length_rate = state.dlength[side];
-    out.wheel_midpoint_base += .5 * Eigen::Vector3d(-length * std::sin(angle), 0., -length * std::cos(angle));
     out.wheel_midpoint_rate_base +=
         .5 * Eigen::Vector3d(-length_rate * std::sin(angle) - length * std::cos(angle) * rate, 0.,
                              -length_rate * std::cos(angle) + length * std::sin(angle) * rate);
@@ -32,8 +42,8 @@ BaseTaskObservation observeBaseTask(const ChassisState& state, const Eigen::Matr
   const Eigen::Vector3d lean_velocity = -(rotation_world_base * omega).cross(contact_radius);
   // Axial spin contributes only along rolling_direction. Solve that component
   // from the existing heading wheel speed, retaining the lean-induced y/z speed.
-  out.wheel_velocity_world = lean_velocity + rolling_direction *
-      ((state.x[V] - forward.dot(lean_velocity)) / forward.dot(rolling_direction));
+  out.wheel_velocity_world =
+      lean_velocity + rolling_direction * ((state.x[V] - forward.dot(lean_velocity)) / forward.dot(rolling_direction));
   out.velocity_world = out.wheel_velocity_world - point_velocity;
   out.height = wheel_height - (rotation_world_base * out.wheel_midpoint_base).z();
   out.height_rate = out.velocity_world.z();
