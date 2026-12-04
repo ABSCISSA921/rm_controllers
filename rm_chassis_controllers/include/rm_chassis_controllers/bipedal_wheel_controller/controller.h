@@ -149,7 +149,7 @@ private:
   VelocityKalmanFilter velocity_kf_;
   Eigen::Matrix3d rotation_world_base_{ Eigen::Matrix3d::Identity() };
   Eigen::Vector3d imu_position_base_{ Eigen::Vector3d::Zero() }, hip_midpoint_base_{ Eigen::Vector3d::Zero() };
-  void setupAttitudeEstimator(ros::NodeHandle& controller_nh);
+  bool setupAttitudeEstimator(ros::NodeHandle& controller_nh);
   void setupVelocityEstimator(ros::NodeHandle& controller_nh);
   void updateGroundVelocity();
   void integrateVelocity();

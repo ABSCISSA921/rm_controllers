@@ -71,10 +71,7 @@ Eigen::Quaterniond AttitudeEstimator::update(const Input& input)
   const Eigen::Quaterniond predicted = (orientation_ * delta_q).normalized();
 
   Eigen::Vector3d radius = input.imu_position_base;
-  if (params_.has_centripetal_radius_x)
-  {
-    radius.x() = params_.centripetal_radius_x;
-  }
+  radius.x() = params_.centripetal_radius_x;
   const Eigen::Vector3d accel = input.specific_force_base - omega.cross(omega.cross(radius));
 
   const double accel_norm = accel.norm();

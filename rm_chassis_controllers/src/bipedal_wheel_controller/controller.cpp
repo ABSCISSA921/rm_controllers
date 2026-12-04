@@ -382,8 +382,7 @@ bool BipedalController::setupParams(ros::NodeHandle& controller_nh)
   setupVelocityEstimator(controller_nh);
   if (!setupLQR(controller_nh))
     return false;
-  setupAttitudeEstimator(controller_nh);
-  return true;
+  return setupAttitudeEstimator(controller_nh);
 }
 
 bool BipedalController::setupModelParams(ros::NodeHandle& controller_nh)
@@ -581,23 +580,33 @@ bool getVectorParam(const ros::NodeHandle& nh, const std::string& name, Eigen::M
 }
 }  // namespace
 
-void BipedalController::setupAttitudeEstimator(ros::NodeHandle& controller_nh)
+bool BipedalController::setupAttitudeEstimator(ros::NodeHandle& controller_nh)
 {
-  AttitudeEstimator::Params params;
-  controller_nh.getParam("attitude_estimator/enabled", params.enabled);
+  AttitudeEstimator::Params params{};
+  if (!controller_nh.getParam("attitude_estimator/enabled", params.enabled))
+  {
+    ROS_ERROR("Param attitude_estimator/enabled not given or not boolean (namespace: %s)",
+              controller_nh.getNamespace().c_str());
+    return false;
+  }
   const std::pair<const char*, double*> parameters[] = {
     { "attitude_estimator/accel_gain_rate", &params.accel_gain_rate },
     { "attitude_estimator/accel_error_low", &params.accel_error_low },
     { "attitude_estimator/accel_error_high", &params.accel_error_high },
     { "attitude_estimator/yaw_accel_gate_low", &params.yaw_accel_gate_low },
     { "attitude_estimator/yaw_accel_gate_high", &params.yaw_accel_gate_high },
-    { "attitude_estimator/yaw_accel_filter_tau", &params.yaw_accel_filter_tau }
+    { "attitude_estimator/yaw_accel_filter_tau", &params.yaw_accel_filter_tau },
+    { "attitude_estimator/centripetal_radius_x", &params.centripetal_radius_x }
   };
   for (const auto& parameter : parameters)
-    controller_nh.getParam(parameter.first, *parameter.second);
-  if (controller_nh.getParam("attitude_estimator/centripetal_radius_x", params.centripetal_radius_x))
-    params.has_centripetal_radius_x = true;
+    if (!controller_nh.getParam(parameter.first, *parameter.second))
+    {
+      ROS_ERROR("Param %s not given or not numeric (namespace: %s)", parameter.first,
+                controller_nh.getNamespace().c_str());
+      return false;
+    }
   attitude_estimator_.configure(params);
+  return true;
 }
 
 void BipedalController::setupVelocityEstimator(ros::NodeHandle& controller_nh)

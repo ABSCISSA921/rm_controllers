@@ -12,15 +12,15 @@ class AttitudeEstimator
 public:
   struct Params
   {
-    bool enabled{ true };
-    double accel_gain_rate{ 0.24 };       // 1/s
-    double accel_error_low{ 0.3 };        // |norm(a)-g|/g ramp start
-    double accel_error_high{ 0.5 };       // |norm(a)-g|/g cutoff
-    double yaw_accel_gate_low{ 2.0 };     // rad/s^2
-    double yaw_accel_gate_high{ 5.0 };    // rad/s^2
-    double yaw_accel_filter_tau{ 0.02 };  // s
-    bool has_centripetal_radius_x{ false };
-    double centripetal_radius_x{ 0. };    // optional override for imu_position_base.x()
+    // Required values are loaded from the controller YAML before configure().
+    bool enabled;
+    double accel_gain_rate;       // 1/s
+    double accel_error_low;       // |norm(a)-g|/g ramp start
+    double accel_error_high;      // |norm(a)-g|/g cutoff
+    double yaw_accel_gate_low;    // rad/s^2
+    double yaw_accel_gate_high;   // rad/s^2
+    double yaw_accel_filter_tau;  // s
+    double centripetal_radius_x;  // m, x component of the centripetal compensation radius
   };
 
   struct Input
@@ -38,7 +38,7 @@ public:
   Eigen::Quaterniond update(const Input& input);
 
 private:
-  Params params_;
+  Params params_{};
   bool initialized_{ false };
   Eigen::Quaterniond orientation_{ Eigen::Quaterniond::Identity() };
   double yaw_rate_filtered_{ 0. };
