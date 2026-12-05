@@ -20,7 +20,6 @@ public:
     double yaw_accel_gate_low;    // rad/s^2
     double yaw_accel_gate_high;   // rad/s^2
     double yaw_accel_filter_tau;  // s
-    double centripetal_radius_x;  // m, x component of the centripetal compensation radius
   };
 
   struct Input
@@ -28,7 +27,7 @@ public:
     Eigen::Quaterniond measured_world_base;
     Eigen::Vector3d angular_velocity_base;
     Eigen::Vector3d specific_force_base;
-    Eigen::Vector3d imu_position_base;
+    Eigen::Vector3d imu_position_base;  // Shared IMU model position supplied by the controller.
     double gravity;
     double dt;
   };

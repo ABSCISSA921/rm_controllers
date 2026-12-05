@@ -148,6 +148,7 @@ private:
   AttitudeEstimator attitude_estimator_;
   VelocityKalmanFilter velocity_kf_;
   Eigen::Matrix3d rotation_world_base_{ Eigen::Matrix3d::Identity() };
+  double centripetal_radius_x_{};  // Shared IMU model x coordinate; y/z come from TF.
   Eigen::Vector3d imu_position_base_{ Eigen::Vector3d::Zero() }, hip_midpoint_base_{ Eigen::Vector3d::Zero() };
   bool setupAttitudeEstimator(ros::NodeHandle& controller_nh);
   void setupVelocityEstimator(ros::NodeHandle& controller_nh);

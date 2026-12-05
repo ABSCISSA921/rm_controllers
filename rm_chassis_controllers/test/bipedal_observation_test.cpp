@@ -20,11 +20,10 @@ AttitudeEstimator::Params attitudeTestParams()
   params.yaw_accel_gate_low = 2.0;
   params.yaw_accel_gate_high = 5.0;
   params.yaw_accel_filter_tau = 0.02;
-  params.centripetal_radius_x = 0.;
   return params;
 }
 
-void setAttitudeTestParams(ros::NodeHandle& nh, const AttitudeEstimator::Params& params)
+void setAttitudeTestParams(ros::NodeHandle& nh, const AttitudeEstimator::Params& params, double radius_x = 0.)
 {
   nh.setParam("attitude_estimator/enabled", params.enabled);
   nh.setParam("attitude_estimator/accel_gain_rate", params.accel_gain_rate);
@@ -33,7 +32,7 @@ void setAttitudeTestParams(ros::NodeHandle& nh, const AttitudeEstimator::Params&
   nh.setParam("attitude_estimator/yaw_accel_gate_low", params.yaw_accel_gate_low);
   nh.setParam("attitude_estimator/yaw_accel_gate_high", params.yaw_accel_gate_high);
   nh.setParam("attitude_estimator/yaw_accel_filter_tau", params.yaw_accel_filter_tau);
-  nh.setParam("attitude_estimator/centripetal_radius_x", params.centripetal_radius_x);
+  nh.setParam("centripetal_radius_x", radius_x);
 }
 
 class YawTraceController : public BipedalController
@@ -134,6 +133,22 @@ protected:
   AttitudeEstimator& attitudeEstimator()
   {
     return controller_.attitude_estimator_;
+  }
+  void imuCycle(double time, double dt = .001)
+  {
+    state().dt = dt;
+    controller_.updateEstimation(ros::Time(time));
+    controller_.updateChassisState();
+    controller_.updateGroundVelocity();
+  }
+  Eigen::Vector3d imuPosition() const
+  {
+    return controller_.imu_position_base_;
+  }
+  void resetEstimators()
+  {
+    controller_.attitude_estimator_.reset();
+    controller_.velocity_kf_.reset();
   }
   void legCommand(double length) { controller_.legCmd_ = length; }
   double observation_time_{0.};
@@ -1798,23 +1813,25 @@ TEST_F(BipedalObservationTest, RestartSeedsEachVirtualLegSpeedFromItsOwnSample)
   EXPECT_NEAR(right.getSpd().dTheta, right_rates[1], 1e-12);
 }
 
-TEST_F(BipedalObservationTest, AttitudeConfigurationRequiresAllTuningParameters)
+TEST_F(BipedalObservationTest, ImuConfigurationRequiresSharedRadiusAndAttitudeParameters)
 {
   ros::NodeHandle nh("~attitude_required");
   setAttitudeTestParams(nh, attitudeTestParams());
   ASSERT_TRUE(setupAttitudeEstimator(nh));
-  const char* required[] = { "enabled",
-                             "accel_gain_rate",
-                             "accel_error_low",
-                             "accel_error_high",
-                             "yaw_accel_gate_low",
-                             "yaw_accel_gate_high",
-                             "yaw_accel_filter_tau",
+  // An old nested key must not silently replace a missing common radius.
+  nh.setParam("attitude_estimator/centripetal_radius_x", .15962);
+  const char* required[] = { "attitude_estimator/enabled",
+                             "attitude_estimator/accel_gain_rate",
+                             "attitude_estimator/accel_error_low",
+                             "attitude_estimator/accel_error_high",
+                             "attitude_estimator/yaw_accel_gate_low",
+                             "attitude_estimator/yaw_accel_gate_high",
+                             "attitude_estimator/yaw_accel_filter_tau",
                              "centripetal_radius_x" };
   for (const char* name : required)
   {
     SCOPED_TRACE(name);
-    const std::string key = std::string("attitude_estimator/") + name;
+    const std::string key = name;
     XmlRpc::XmlRpcValue value;
     ASSERT_TRUE(nh.getParam(key, value));
     ASSERT_TRUE(nh.deleteParam(key));
@@ -1842,15 +1859,14 @@ TEST_F(BipedalObservationTest, AttitudeConfigurationUsesSuppliedValues)
   {
     SCOPED_TRACE(scenario);
     params.enabled = scenario != 3;
-    params.centripetal_radius_x = radii[scenario];
-    setAttitudeTestParams(nh, params);
+    setAttitudeTestParams(nh, params, radii[scenario]);
     ASSERT_TRUE(setupAttitudeEstimator(nh));
     attitudeEstimator().reset();
     AttitudeEstimator reference;
     reference.configure(params);
     AttitudeEstimator::Input input;
     input.measured_world_base = Eigen::Quaterniond(Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitY()));
-    input.imu_position_base = Eigen::Vector3d(0.2, 0.01, -0.1);
+    input.imu_position_base = Eigen::Vector3d(radii[scenario], 0.01, -0.1);
     input.gravity = 9.8;
     input.dt = 0.002;
     for (int i = 0; i < 1000; ++i)
@@ -1866,10 +1882,74 @@ TEST_F(BipedalObservationTest, AttitudeConfigurationUsesSuppliedValues)
   }
 }
 
+TEST_F(BipedalObservationTest, SharedImuRadiusKeepsBothEstimatorsConsistentDuringPureSpin)
+{
+  ros::NodeHandle nh("~shared_imu_radius");
+  const Eigen::Quaterniond mounting = Eigen::Quaterniond(Eigen::AngleAxisd(.2, Eigen::Vector3d::UnitZ()) *
+                                                         Eigen::AngleAxisd(-.1, Eigen::Vector3d::UnitX()));
+  geometry_msgs::TransformStamped transform;
+  transform.header.frame_id = "base_link";
+  transform.child_frame_id = "test_imu_frame";
+  transform.transform.translation.x = .15962;
+  transform.transform.translation.y = .01;
+  transform.transform.translation.z = -.099125;
+  transform.transform.rotation.x = mounting.x();
+  transform.transform.rotation.y = mounting.y();
+  transform.transform.rotation.z = mounting.z();
+  transform.transform.rotation.w = mounting.w();
+  ASSERT_TRUE(transforms_.setTransform(transform, "test", true));
+  // Keep a conflicting legacy value to verify the common parameter is authoritative.
+  nh.setParam("attitude_estimator/centripetal_radius_x", .2);
+
+  for (double radius_x : { .15962, .105, 0. })
+    for (bool enabled : { true, false })
+      for (double yaw_rate : { -14., 14. })
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "radius=" << radius_x << " enabled=" << enabled << " yaw_rate=" << yaw_rate);
+        auto params = attitudeTestParams();
+        params.enabled = enabled;
+        setAttitudeTestParams(nh, params, radius_x);
+        ASSERT_TRUE(setupAttitudeEstimator(nh));
+        resetEstimators();
+
+        const Eigen::Vector3d radius(radius_x, .01, -.099125);
+        const Eigen::Vector3d omega(0., 0., yaw_rate);
+        const Eigen::Vector3d force = Eigen::Vector3d(0., 0., config().model.g) + omega.cross(omega.cross(radius));
+        const Eigen::Vector3d imu_gyro = mounting.conjugate() * omega;
+        const Eigen::Vector3d imu_force = mounting.conjugate() * force;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+          gyro_[axis] = imu_gyro[axis];
+          acceleration_[axis] = imu_force[axis];
+        }
+        // Equal and opposite wheel rates give zero wheel-midpoint translation.
+        const double wheel_rate =
+            yaw_rate * controller_.getChassisGeometryParams()->wheel_track / (2. * config().wheel_radius);
+        velocities_[4] = -wheel_rate;
+        velocities_[5] = wheel_rate;
+        for (int i = 0; i < 2000; ++i)
+        {
+          const Eigen::Quaterniond measured =
+              Eigen::Quaterniond(Eigen::AngleAxisd(yaw_rate * i * .001, Eigen::Vector3d::UnitZ())) * mounting;
+          for (int component = 0; component < 4; ++component)
+            orientation_[component] = measured.coeffs()[component];
+          imuCycle(10. + i * .001);
+        }
+        EXPECT_TRUE(imuPosition().isApprox(radius, 1e-12));
+        EXPECT_NEAR(state().roll, 0., 1e-9);
+        EXPECT_NEAR(state().pitch, 0., 1e-9);
+        EXPECT_NEAR(state().x[V], 0., 1e-9);
+        EXPECT_NEAR(state().x_vel, 0., 1e-9);
+        EXPECT_NEAR(state().linear_acc.x, force.x(), 1e-12);
+        EXPECT_NEAR(state().linear_acc.y, force.y(), 1e-12);
+        EXPECT_NEAR(state().linear_acc.z, force.z(), 1e-12);
+      }
+}
+
 TEST(AttitudeEstimatorTest, SuppressesSpinUpCentripetalTilt)
 {
   const Eigen::Vector3d radius(0.105, 0., -0.099125);
-  const Eigen::Vector3d tf_radius(0.15962, 0., -0.099125);
   const Eigen::Vector3d gravity(0., 0., 9.8);
   const double dt = 0.001;
   const double accel_yaw = 16.0;
@@ -1882,10 +1962,6 @@ TEST(AttitudeEstimatorTest, SuppressesSpinUpCentripetalTilt)
       params.accel_error_low = 0.1;
       params.accel_error_high = 0.2;
       params.yaw_accel_gate_low = params.yaw_accel_gate_high = 0.;
-    }
-    else
-    {
-      params.centripetal_radius_x = radius.x();
     }
     estimator.configure(params);
 
@@ -1903,7 +1979,7 @@ TEST(AttitudeEstimatorTest, SuppressesSpinUpCentripetalTilt)
       input.measured_world_base = Eigen::Quaterniond(Eigen::AngleAxisd(0.5 * wz * t, Eigen::Vector3d::UnitZ()));
       input.angular_velocity_base = omega;
       input.specific_force_base = specific_force;
-      input.imu_position_base = gated ? tf_radius : Eigen::Vector3d::Zero();
+      input.imu_position_base = gated ? radius : Eigen::Vector3d::Zero();
       input.gravity = gravity.z();
       input.dt = dt;
       out = estimator.update(input);
@@ -1961,7 +2037,6 @@ TEST(AttitudeEstimatorTest, CentripetalCompensationTracksVerticalAtSteadySpin)
 
   AttitudeEstimator tf_estimator;
   auto tf_params = attitudeTestParams();
-  tf_params.centripetal_radius_x = tf_radius.x();
   tf_estimator.configure(tf_params);
 
   AttitudeEstimator::Input tf_input;
@@ -1983,7 +2058,6 @@ TEST(AttitudeEstimatorTest, CentripetalCompensationTracksVerticalAtSteadySpin)
 
   AttitudeEstimator override_estimator;
   auto params = attitudeTestParams();
-  params.centripetal_radius_x = override_radius.x();
   params.yaw_accel_gate_low = params.yaw_accel_gate_high = 0.;
   override_estimator.configure(params);
 
@@ -1992,7 +2066,7 @@ TEST(AttitudeEstimatorTest, CentripetalCompensationTracksVerticalAtSteadySpin)
       Eigen::Quaterniond(Eigen::AngleAxisd(3.0 * M_PI / 180.0, Eigen::Vector3d::UnitX()));
   override_input.angular_velocity_base = omega;
   override_input.specific_force_base = gravity + omega.cross(omega.cross(override_radius));
-  override_input.imu_position_base = tf_radius;
+  override_input.imu_position_base = override_radius;
   override_input.gravity = gravity.z();
   override_input.dt = 0.001;
 

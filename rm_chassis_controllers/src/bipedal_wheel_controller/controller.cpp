@@ -167,7 +167,8 @@ void BipedalController::updateEstimation(const ros::Time& time)
     const tf2::Vector3 acceleration =
         base_imu_basis * tf2::Vector3(specific_force.x(), specific_force.y(), specific_force.z());
     const auto& translation = imu_to_base.transform.translation;
-    imu_position_base_ << translation.x, translation.y, translation.z;
+    // Both estimators use this model position, while TF still defines the IMU axes and y/z installation coordinates.
+    imu_position_base_ << centripetal_radius_x_, translation.y, translation.z;
 
     AttitudeEstimator::Input attitude_input;
     attitude_input.measured_world_base = Eigen::Quaterniond(measured_world_base_q.w(), measured_world_base_q.x(),
@@ -596,7 +597,7 @@ bool BipedalController::setupAttitudeEstimator(ros::NodeHandle& controller_nh)
     { "attitude_estimator/yaw_accel_gate_low", &params.yaw_accel_gate_low },
     { "attitude_estimator/yaw_accel_gate_high", &params.yaw_accel_gate_high },
     { "attitude_estimator/yaw_accel_filter_tau", &params.yaw_accel_filter_tau },
-    { "attitude_estimator/centripetal_radius_x", &params.centripetal_radius_x }
+    { "centripetal_radius_x", &centripetal_radius_x_ }
   };
   for (const auto& parameter : parameters)
     if (!controller_nh.getParam(parameter.first, *parameter.second))
