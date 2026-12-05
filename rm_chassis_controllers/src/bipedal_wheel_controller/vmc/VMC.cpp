@@ -27,8 +27,8 @@ void VMC::leg_pos(double phi1, double phi4)
 
 void VMC::leg_spd(double dphi1, double dphi4)
 {
-  const double length_rate = J_[0][0] * dphi1 + J_[0][1] * dphi4;
-  const double angle_rate = J_[1][0] * dphi1 + J_[1][1] * dphi4;
+  const double length_rate = jacobian_(0, 0) * dphi1 + jacobian_(0, 1) * dphi4;
+  const double angle_rate = jacobian_(1, 0) * dphi1 + jacobian_(1, 1) * dphi4;
   if (!speed_filter_initialized_)
   {
     spd_ = { length_rate, angle_rate };
@@ -48,15 +48,12 @@ void VMC::resetSpeedFilter()
 void VMC::leg_conv(double F, double Tp, double* T)
 {
   // J^T * [F; Tp]
-  T[0] = J_[0][0] * F + J_[1][0] * Tp;
-  T[1] = J_[0][1] * F + J_[1][1] * Tp;
+  T[0] = jacobian_(0, 0) * F + jacobian_(1, 0) * Tp;
+  T[1] = jacobian_(0, 1) * F + jacobian_(1, 1) * Tp;
 }
 
 void VMC::calc_jacobian(double phi1, double phi4)
 {
-  phi1_ = phi1;
-  phi4_ = phi4;
-
   const double YD = l4_ * std::sin(phi4);
   const double YB = l1_ * std::sin(phi1);
   const double XD = l5_ + l4_ * std::cos(phi4);
@@ -73,17 +70,10 @@ void VMC::calc_jacobian(double phi1, double phi4)
   const double phi0 = std::atan2(YC, XC - l5_ / 2.);
   const double s32 = std::sin(phi3 - phi2);
 
-  J_[0][0] = (l1_ * std::sin(phi0 - phi3) * std::sin(phi1 - phi2)) / s32;
-  J_[0][1] = (l4_ * std::sin(phi0 - phi2) * std::sin(phi3 - phi4)) / s32;
-  J_[1][0] = (l1_ * std::cos(phi0 - phi3) * std::sin(phi1 - phi2)) / (L0 * s32);
-  J_[1][1] = (l4_ * std::cos(phi0 - phi2) * std::sin(phi3 - phi4)) / (L0 * s32);
-}
-
-Eigen::Matrix2d VMC::jacobian() const
-{
-  Eigen::Matrix2d result;
-  result << J_[0][0], J_[0][1], J_[1][0], J_[1][1];
-  return result;
+  jacobian_(0, 0) = (l1_ * std::sin(phi0 - phi3) * std::sin(phi1 - phi2)) / s32;
+  jacobian_(0, 1) = (l4_ * std::sin(phi0 - phi2) * std::sin(phi3 - phi4)) / s32;
+  jacobian_(1, 0) = (l1_ * std::cos(phi0 - phi3) * std::sin(phi1 - phi2)) / (L0 * s32);
+  jacobian_(1, 1) = (l4_ * std::cos(phi0 - phi2) * std::sin(phi3 - phi4)) / (L0 * s32);
 }
 
 bool VMC::solveVirtualForce(double tau1, double tau2, LegForce& out, double min_rcond) const

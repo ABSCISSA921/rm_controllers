@@ -7,14 +7,12 @@
 
 namespace rm_chassis_controllers
 {
-Protect::Protect(BipedalControllerInterface *controller_,
-                 const std::vector<hardware_interface::JointHandle *> &joint_handles,
-                 const std::vector<control_toolbox::Pid *> &pid_legs,
+Protect::Protect(BipedalController *controller_, const std::vector<control_toolbox::Pid *> &pid_legs,
                  const std::vector<control_toolbox::Pid *> &pid_thetas,
                  const std::vector<control_toolbox::Pid *> &pid_wheels, control_toolbox::Pid *pid_theta_diff,
                  control_toolbox::Pid *pid_yaw_vel)
-    : ModeBase(controller_), joint_handles_(joint_handles), pid_legs_(pid_legs), pid_thetas_(pid_thetas),
-      pid_wheels_(pid_wheels), pid_theta_diff_(pid_theta_diff), pid_yaw_vel_(pid_yaw_vel)
+    : ModeBase(controller_), pid_legs_(pid_legs), pid_thetas_(pid_thetas), pid_wheels_(pid_wheels),
+      pid_theta_diff_(pid_theta_diff), pid_yaw_vel_(pid_yaw_vel)
 {
   double leg_len_acc = 20, leg_theta_acc = 10;
   ramp_length_des_l_ = std::make_shared<RampFilter<double>>(leg_len_acc, 0.001);
@@ -23,7 +21,7 @@ Protect::Protect(BipedalControllerInterface *controller_,
   ramp_angle_des_r_ = std::make_shared<RampFilter<double>>(leg_theta_acc, 0.001);
 }
 
-void Protect::execute(const ros::Time &time, const ros::Duration &period)
+Joint6 Protect::execute(const ros::Time &time, const ros::Duration &period)
 {
   if (!controller->getStateChange())
   {
@@ -42,8 +40,8 @@ void Protect::execute(const ros::Time &time, const ros::Duration &period)
     ramp_angle_des_l_->clear(controller->getLegState(LEFT).vmc->getPos().theta);
     ramp_angle_des_r_->clear(controller->getLegState(RIGHT).vmc->getPos().theta);
   }
-  auto &left_leg_state = controller->getLegState(LEFT);
-  auto &right_leg_state = controller->getLegState(RIGHT);
+  const auto &left_leg_state = controller->getLegState(LEFT);
+  const auto &right_leg_state = controller->getLegState(RIGHT);
   const auto &left_pos = left_leg_state.vmc->getPos();
   const auto &right_pos = right_leg_state.vmc->getPos();
   const auto &chassis_geometry_params = controller->getChassisGeometryParams();
@@ -81,14 +79,13 @@ void Protect::execute(const ros::Time &time, const ros::Duration &period)
   right_cmd.torque = pid_thetas_[1]->computeCommand(theta_des_r - right_pos.theta, period) - T_theta_diff;
   double T_yaw = pid_yaw_vel_->computeCommand(vel_cmd_.z - chassis_state.angular_vel.z, period);
   double left_wheel_cmd =
-      pid_wheels_[0]->computeCommand(left_wheel_desired_vel - joint_handles_[4]->getVelocity(), period) - T_yaw;
+      pid_wheels_[0]->computeCommand(left_wheel_desired_vel - controller->getWheelVelocity(LEFT), period) - T_yaw;
   double right_wheel_cmd =
-      pid_wheels_[1]->computeCommand(right_wheel_desired_vel - joint_handles_[5]->getVelocity(), period) + T_yaw;
+      pid_wheels_[1]->computeCommand(right_wheel_desired_vel - controller->getWheelVelocity(RIGHT), period) + T_yaw;
 
   left_leg_state.vmc->leg_conv(left_cmd.force, left_cmd.torque, left_cmd.input);
   right_leg_state.vmc->leg_conv(right_cmd.force, right_cmd.torque, right_cmd.input);
 
-  setJointCommands(joint_handles_, left_cmd, right_cmd, left_wheel_cmd, right_wheel_cmd);
   // Exit
   if (abs(chassis_state.pitch) < 0.3f && abs(chassis_state.angular_vel.y) < 0.2f &&
       abs(left_pos.theta + right_pos.theta) / 2.0f < 0.2f)
@@ -103,6 +100,7 @@ void Protect::execute(const ros::Time &time, const ros::Duration &period)
     controller->setMode(BalanceMode::RECOVER);
     ROS_INFO("[balance] Exit PROTECT");
   }
+  return jointCommands(left_cmd, right_cmd, left_wheel_cmd, right_wheel_cmd);
 }
 
 } // namespace rm_chassis_controllers

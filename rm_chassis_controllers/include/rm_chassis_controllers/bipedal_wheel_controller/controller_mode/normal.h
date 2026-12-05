@@ -1,7 +1,6 @@
 #pragma once
 
 #include <control_toolbox/pid.h>
-#include <hardware_interface/joint_command_interface.h>
 #include "mode_base.h"
 #include "jump.h"
 
@@ -10,10 +9,9 @@ namespace rm_chassis_controllers
 class Normal : public ModeBase
 {
 public:
-  Normal(BipedalControllerInterface* controller, const std::vector<hardware_interface::JointHandle*>& joints,
-         const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll);
+  Normal(BipedalController* controller, const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll);
 
-  void execute(const ros::Time& time, const ros::Duration& period) override;
+  Joint6 execute(const ros::Time& time, const ros::Duration& period) override;
   void reset() override;
   const char* name() const override { return "NORMAL"; }
   const JumpStateMachine::Decision& jumpDecision() const { return decision_; }
@@ -24,7 +22,6 @@ private:
 
   JumpStateMachine jump_;
   JumpStateMachine::Decision decision_;
-  std::vector<hardware_interface::JointHandle*> joints_;
   std::vector<control_toolbox::Pid*> legs_;
   control_toolbox::Pid* roll_;
 

@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <hardware_interface/joint_command_interface.h>
 #include <control_toolbox/pid.h>
 
 #include "bipedal_wheel_controller/controller_mode/mode_base.h"
@@ -36,16 +35,14 @@ class Recover : public ModeBase
   } LegRecoveryState;
 
 public:
-  Recover(BipedalControllerInterface *controller_, const std::vector<hardware_interface::JointHandle *> &joint_handles,
-          const std::vector<control_toolbox::Pid *> &pid_legs, const std::vector<control_toolbox::Pid *> &pid_thetas,
-          control_toolbox::Pid *pid_theta_diff);
-  void execute(const ros::Time &time, const ros::Duration &period) override;
+  Recover(BipedalController *controller_, const std::vector<control_toolbox::Pid *> &pid_legs,
+          const std::vector<control_toolbox::Pid *> &pid_thetas, control_toolbox::Pid *pid_theta_diff);
+  Joint6 execute(const ros::Time &time, const ros::Duration &period) override;
   inline void detectChassisStateToRecover(const ChassisState &chassis_state);
   inline void detectLegRecoveryState(LegRecoveryState &recovery_state, const double &leg_pos);
   const char *name() const override { return "RECOVER"; }
 
 private:
-  std::vector<hardware_interface::JointHandle *> joint_handles_;
   std::vector<control_toolbox::Pid *> pid_legs_, pid_thetas_;
   control_toolbox::Pid *pid_theta_diff_;
   double leg_recovery_velocity_{5.0}, threshold_{0.05}, leg_theta_diff_{0.0}, desired_leg_length_{0.36};

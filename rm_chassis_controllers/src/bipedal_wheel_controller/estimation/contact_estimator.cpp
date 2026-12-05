@@ -153,17 +153,23 @@ ContactEstimate ContactEstimator::update(const Input& input)
     result.airborne_candidate = result.force <= params_.airborne_force;
     result.contact_candidate = result.force >= params_.contact_force;
     history.air_time = result.airborne_candidate
-        ? (history.air_candidate ? history.air_time + h1 : history.air_time)
+        ? std::min(params_.airborne_dwell, history.air_candidate ? history.air_time + h1 : history.air_time)
         : std::max(0., history.air_time - 3. * h1);
     history.contact_time = result.contact_candidate
-        ? (history.contact_candidate ? history.contact_time + h1 : history.contact_time)
+        ? std::min(params_.contact_dwell, history.contact_candidate ? history.contact_time + h1 : history.contact_time)
         : std::max(0., history.contact_time - 3. * h1);
     history.air_candidate = result.airborne_candidate;
     history.contact_candidate = result.contact_candidate;
     if (history.air_time + 1e-12 >= params_.airborne_dwell)
+    {
       history.state = ContactState::AIRBORNE;
+      history.contact_time = 0.;
+    }
     else if (history.contact_time + 1e-12 >= params_.contact_dwell)
+    {
       history.state = ContactState::CONTACT;
+      history.air_time = 0.;
+    }
     result.state = history.state;
   }
   return output;

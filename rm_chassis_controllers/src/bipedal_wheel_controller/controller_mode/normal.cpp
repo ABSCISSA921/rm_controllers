@@ -20,23 +20,21 @@ int postureMode(const ChassisState& state, double reference_length)
 }
 }  // namespace
 
-Normal::Normal(BipedalControllerInterface* controller, const std::vector<hardware_interface::JointHandle*>& joints,
-               const std::vector<control_toolbox::Pid*>& legs, control_toolbox::Pid* roll)
-  : ModeBase(controller), jump_(controller->getActionParams().jump), joints_(joints), legs_(legs), roll_(roll)
+Normal::Normal(BipedalController* controller, const std::vector<control_toolbox::Pid*>& legs,
+               control_toolbox::Pid* roll)
+  : ModeBase(controller), jump_(controller->getActionParams().jump), legs_(legs), roll_(roll)
 {
 }
 
 void Normal::reset()
 {
-  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
   jump_.reset(controller->jumpCmd_);
   decision_ = JumpStateMachine::Decision{};
   controller->jump_active_.store(false, std::memory_order_release);
 }
 
-void Normal::execute(const ros::Time& time, const ros::Duration& period)
+Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
 {
-  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
   auto& feedback = controller->normal_feedback_;
   auto& state = controller->chassis_state_;
   const auto& action = controller->action_params_;
@@ -119,14 +117,21 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   cmd.normal_leg_ki = leg_gains.i_gain_;
   cmd.normal_leg_kd = leg_gains.d_gain_;
   cmd.normal_leg_imax = leg_gains.i_max_;
+  cmd.normal_leg_imin = leg_gains.i_min_;
+  double p_error = 0., i_error_left = 0., i_error_right = 0., d_error = 0.;
+  legs_[LEFT]->getCurrentPIDErrors(&p_error, &i_error_left, &d_error);
+  legs_[RIGHT]->getCurrentPIDErrors(&p_error, &i_error_right, &d_error);
+  const double right_ki = legs_[RIGHT]->getGains().i_gain_;
+  cmd.normal_leg_integral = 0.5 * (leg_gains.i_gain_ * i_error_left + right_ki * i_error_right);
   cmd.equilibrium = equilibrium;
   for (int side = 0; side < 2; ++side)
   {
     const auto& vmc = *controller->getLegState(static_cast<Side>(side)).vmc;
     cmd.mech_angle[side] = vmc.getPos().theta;
     cmd.filtered_world_rate[side] = vmc.getSpd().dTheta + state.x[BODY_RATE];
-    cmd.leg_dq[2 * side] = joints_[2 * side]->getVelocity();
-    cmd.leg_dq[2 * side + 1] = joints_[2 * side + 1]->getVelocity();
+    cmd.leg_dq[2 * side] = controller->getJointVelocity(2 * side);
+    cmd.leg_dq[2 * side + 1] = controller->getJointVelocity(2 * side + 1);
+    cmd.wheel_dq[side] = controller->getWheelVelocity(static_cast<Side>(side));
   }
 
   const auto previous_phase = decision_.phase;
@@ -182,8 +187,7 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   if (requested_mode != NORMAL)
   {
     requestMode(requested_mode);
-    setJointCommands(joints_, { 0., 0., { 0., 0. } }, { 0., 0., { 0., 0. } });
-    return;
+    return Joint6::Zero();
   }
 
   if (decision_.active)
@@ -228,17 +232,12 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
     }
 
     const JumpStateMachine::Output out = jump_.computeCommand(state, cmd, decision_, lqr_u, jacobians, spring_forces);
-    joints_[0]->setCommand(out.leg_tau[0]);
-    joints_[1]->setCommand(out.leg_tau[1]);
-    joints_[2]->setCommand(out.leg_tau[2]);
-    joints_[3]->setCommand(out.leg_tau[3]);
-    joints_[4]->setCommand(out.tw[0]);
-    joints_[5]->setCommand(out.tw[1]);
-
     feedback.output << out.tw[0], out.tw[1], out.tp[0], out.tp[1];
     feedback.axial_force = out.motor_force;
     feedback.active = true;
-    return;
+    Joint6 commands;
+    commands << out.leg_tau[0], out.leg_tau[1], out.leg_tau[2], out.leg_tau[3], out.tw[0], out.tw[1];
+    return commands;
   }
 
   // Ordinary Normal ten-state control (unrelated to jump).
@@ -268,21 +267,17 @@ void Normal::execute(const ros::Time& time, const ros::Duration& period)
   double lt[2], rt[2];
   controller->getLegState(LEFT).vmc->leg_conv(force[0], input[2], lt);
   controller->getLegState(RIGHT).vmc->leg_conv(force[1], input[3], rt);
-  joints_[0]->setCommand(lt[0]);
-  joints_[1]->setCommand(lt[1]);
-  joints_[2]->setCommand(rt[0]);
-  joints_[3]->setCommand(rt[1]);
-  joints_[4]->setCommand(input[0]);
-  joints_[5]->setCommand(input[1]);
 
   feedback.output = input;
   feedback.axial_force = force;
   feedback.active = true;
+  Joint6 commands;
+  commands << lt[0], lt[1], rt[0], rt[1], input[0], input[1];
+  return commands;
 }
 
 void Normal::requestMode(int mode)
 {
-  auto* controller = static_cast<BipedalController*>(ModeBase::controller);
   if (mode == PROTECT || mode == SIT_DOWN)
     controller->chassis_state_.x[S] = 0.;
   controller->normal_feedback_.active = controller->normal_feedback_.reference_valid = false;

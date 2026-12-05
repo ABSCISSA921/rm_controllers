@@ -481,12 +481,80 @@ TEST(ContactEstimatorTest, TuckBandIsInsideDomainAndOldOverRetractionStaysUnknow
     }
     EXPECT_EQ(out.legs[0].valid, length >= .06);
     EXPECT_TRUE(out.legs[1].valid);
-    if (length < .09)
+    if (length < .06)
     {
       EXPECT_EQ(out.legs[0].state, ContactState::UNKNOWN);
       EXPECT_TRUE(std::isnan(out.legs[0].force));
     }
   }
+}
+
+TEST(ContactEstimatorTest, LongStandingContactDoesNotWindUpAgainstShortAirborneGlitch)
+{
+  ContactEstimator estimator;
+  auto p = parameters();
+  p.filter_tau = 1e-9;
+  ASSERT_TRUE(estimator.configure(p));
+  ContactEstimate out;
+  int k = 0;
+  // Stand continuously for 2 seconds so unbounded contact_time would wind up to 2.0 s.
+  for (; k < 2000; ++k)
+    out = estimator.update(sample(k * .001, 100.));
+  ASSERT_EQ(out.legs[0].state, ContactState::CONTACT);
+
+  // Confirm airborne after full 10 ms dwell (first candidate at k=2000 -> confirmed at k=2010).
+  for (int i = 0; i < 15; ++i, ++k)
+  {
+    auto x = sample(k * .001, 0.);
+    x.specific_force_base.setZero();
+    out = estimator.update(x);
+  }
+  ASSERT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+
+  // A 5 ms mid-air spike (>= contact_force) must NOT flip to CONTACT.
+  for (int i = 0; i < 5; ++i, ++k)
+    out = estimator.update(sample(k * .001, 50.));
+  EXPECT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+
+  // Returning to free fall stays AIRBORNE, then a full 10 ms sustained contact confirms CONTACT.
+  for (int i = 0; i < 5; ++i, ++k)
+  {
+    auto x = sample(k * .001, 0.);
+    x.specific_force_base.setZero();
+    out = estimator.update(x);
+  }
+  EXPECT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+  // 1-step middle-sample latency + first candidate + 10 ms dwell = 12 samples.
+  for (int i = 0; i < 11; ++i, ++k)
+    out = estimator.update(sample(k * .001, 100.));
+  EXPECT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+  out = estimator.update(sample(k * .001, 100.));
+  EXPECT_EQ(out.legs[0].state, ContactState::CONTACT);
+}
+
+TEST(ContactEstimatorTest, LongFlightAirTimeDoesNotDelayTouchdownDetection)
+{
+  ContactEstimator estimator;
+  auto p = parameters();
+  p.filter_tau = 1e-9;
+  ASSERT_TRUE(estimator.configure(p));
+  ContactEstimate out;
+  int k = 0;
+  // Fly continuously for 400 ms so unbounded air_time would wind up and delay touchdown by ~130 ms.
+  for (; k < 400; ++k)
+  {
+    auto x = sample(k * .001, 0.);
+    x.specific_force_base.setZero();
+    out = estimator.update(x);
+  }
+  ASSERT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+
+  // Sustained contact must confirm in exact contact_dwell (1-step middle sample + first candidate + 10 ms = 12).
+  for (int i = 0; i < 11; ++i, ++k)
+    out = estimator.update(sample(k * .001, 100.));
+  EXPECT_EQ(out.legs[0].state, ContactState::AIRBORNE);
+  out = estimator.update(sample(k * .001, 100.));
+  EXPECT_EQ(out.legs[0].state, ContactState::CONTACT);
 }
 
 int main(int argc, char** argv)

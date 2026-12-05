@@ -69,7 +69,10 @@ public:
    */
   void leg_conv(double F, double Tp, double T[2]);
 
-  Eigen::Matrix2d jacobian() const;
+  const Eigen::Matrix2d& jacobian() const
+  {
+    return jacobian_;
+  }
   // Solves J^T [F, Tp] = tau. Failure leaves out unchanged; it is not a zero-force measurement.
   bool solveVirtualForce(double tau1, double tau2, LegForce& out, double min_rcond = 1e-4) const;
   // Same solve for a time-aligned historical Jacobian. Scale the radial row before conditioning.
@@ -96,18 +99,6 @@ public:
   {
     return l2_;
   }
-  inline double getL3() const
-  {
-    return l3_;
-  }
-  inline double getL4() const
-  {
-    return l4_;
-  }
-  inline double getL5() const
-  {
-    return l5_;
-  }
   inline const LegPos& getPos() const
   {
     return pos_;
@@ -117,8 +108,7 @@ public:
     return spd_;
   }
 private:
-  double J_[2][2]{};
-  double phi1_, phi4_;
+  Eigen::Matrix2d jacobian_{ Eigen::Matrix2d::Zero() };
   LegPos pos_;
   LegSpd spd_{};
 

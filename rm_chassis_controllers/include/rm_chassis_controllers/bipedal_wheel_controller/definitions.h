@@ -79,18 +79,22 @@ struct JumpParams
   bool enabled{ false };
   double cooldown{ 2.0 };
 
-  // Takeoff (10)
-  double preload_length{ 0.12 }, thrust_force{ 350.0 }, thrust_length{ 0.25 };
+  // Takeoff (11)
+  double preload_length{ 0.12 }, thrust_force{ 350.0 }, thrust_length{ 0.25 }, drive_force_ramp{ 0.015 };
   double drive_kp{ 28.0 }, drive_kd{ 3.5 }, drive_pitch_target{ 0.08 }, drive_rate_target{ 0.35 };
   double theta_eq_launch_max{ 0.11 }, preload_tilt_wait_max{ 0.80 }, cone_exit_angle{ 0.27 };
 
-  // Airborne (10)
-  double tuck_length{ 0.12 }, air_extend{ 0.25 }, air_extend_start{ 0.135 }, air_extend_time{ 0.17 };
+  // Airborne (16)
+  double release_time{ 0.025 }, min_air_time{ 0.06 };
+  double tuck_length{ 0.12 }, air_tuck_time{ 0.13 }, air_extend{ 0.25 }, air_extend_start{ 0.135 },
+      air_extend_time{ 0.17 };
   double air_kp{ 850.0 }, air_kd{ 42.0 };
-  double air_theta{ 0.10 }, air_theta_kp{ 6.0 }, air_theta_kd{ 0.8 }, air_body_kd{ 1.8 };
+  double air_theta{ 0.10 }, air_theta_vel_gain{ 0.03 }, air_theta_time{ 0.18 };
+  double air_theta_kp{ 6.0 }, air_theta_kd{ 0.8 }, air_body_kd{ 1.8 };
+  double air_wheel_kp{ 0.12 };
 
-  // Landing (6)
-  double landing_v_hold{ 0.08 }, landing_v_blend{ 0.25 };
+  // Landing (7)
+  double landing_hold{ 0.05 }, landing_v_hold{ 0.08 }, landing_v_blend{ 0.25 };
   double landing_kp_init{ 1050.0 }, landing_kd{ 190.0 }, landing_shrink_time{ 0.55 }, landing_pitch_kd{ 4.0 };
 
   // Hardware & framework invariants
@@ -104,7 +108,6 @@ struct JumpParams
   static constexpr double kSwingTorqueLimit = 12.0;
   static constexpr double kAxialForceMin = -450.0;
   static constexpr double kAxialForceMax = 500.0;
-  static constexpr double kSupportBias = 135.0;
 
   bool valid() const;
 };
@@ -169,12 +172,6 @@ enum Side
 {
   LEFT = 0,
   RIGHT,
-};
-
-enum
-{
-  WHEEL_T = 0,
-  LEG_Tp,
 };
 
 // Named mode views derived from the canonical X10, not a second estimator.

@@ -8,9 +8,9 @@
 #include <Eigen/Dense>
 #include <geometry_msgs/Vector3.h>
 #include <angles/angles.h>
+#include <control_toolbox/pid.h>
 
 #include "bipedal_wheel_controller/definitions.h"
-#include "bipedal_wheel_controller/controller_interface.h"
 
 namespace rm_chassis_controllers
 {
@@ -19,8 +19,10 @@ class BipedalController;
 class ModeBase
 {
 public:
-  explicit ModeBase(BipedalControllerInterface *controller_) : controller(controller_) {}
-  virtual void execute(const ros::Time &time, const ros::Duration &period) = 0;
+  explicit ModeBase(BipedalController *controller_) : controller(controller_) {}
+  // Return this cycle's torques in hip/knee left, hip/knee right, wheel left/right order.
+  // The controller owns the hardware handles and applies the result.
+  virtual Joint6 execute(const ros::Time &time, const ros::Duration &period) = 0;
   virtual void reset() {}
   virtual const char *name() const = 0;
   virtual ~ModeBase() = default;
@@ -29,8 +31,12 @@ public:
   inline bool getUnstick() { return (left_unstick_ && right_unstick_); }
 
 protected:
+  void detectLegState(const LegPosture &posture, LegOrientation &orientation) const;
+  static double computeSwingTorque(const VMC &vmc, LegOrientation orientation, double desired_angle,
+                                   double desired_rate, control_toolbox::Pid &angle_pid,
+                                   control_toolbox::Pid &rate_pid, const ros::Duration &period);
   bool left_unstick_{false}, right_unstick_{false};
-  BipedalControllerInterface *controller{nullptr};
+  BipedalController *controller{nullptr};
 };
 
 } // namespace rm_chassis_controllers

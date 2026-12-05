@@ -10,7 +10,6 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
 #include <pluginlib/class_list_macros.hpp>
-#include <unsupported/Eigen/MatrixFunctions>
 
 namespace rm_chassis_controllers
 {
@@ -40,7 +39,7 @@ bool BipedalController::init(hardware_interface::RobotHW *robot_hw, ros::NodeHan
     return false;
   }
 
-  mode_manager_ = std::make_shared<ModeManager>(this, controller_nh, joint_handles_);
+  mode_manager_ = std::make_shared<ModeManager>(this, controller_nh);
 
   auto legCmdCallback = [this](const rm_msgs::LegCmd::ConstPtr &msg) {
     LegSetpoint command;
@@ -131,15 +130,15 @@ void BipedalController::moveJoint(const ros::Time &time, const ros::Duration &pe
     normal_feedback_.reference_valid = false;
     integrateVelocity(); // Mechanical modes use the current kinematic speed.
   }
+  const Joint6 commands = mode_manager_->getModeImpl()->execute(time, period);
   if (state_ == rm_msgs::ChassisCmd::FALLEN)
   {
-    mode_manager_->getModeImpl()->execute(time, period);
-    setJointCommands(joint_handles_, {0, 0, {0., 0.}}, {0, 0, {0., 0.}});
+    setJointCommands(joint_handles_, Joint6::Zero());
     if (status_due)
       publishCompatibilityStatus(time);
     return;
   }
-  mode_manager_->getModeImpl()->execute(time, period);
+  setJointCommands(joint_handles_, commands);
   if (status_due)
     publishCompatibilityStatus(time);
   pubState();
@@ -151,30 +150,29 @@ void BipedalController::updateEstimation()
   const auto *gyro = imu_handle_.getAngularVelocity();
   const auto *specific_force = imu_handle_.getLinearAcceleration();
   const tf2::Quaternion world_imu(orientation[0], orientation[1], orientation[2], orientation[3]);
-  const tf2::Transform world_base = tf2::Transform(world_imu) * tf2::Transform(rotation_base_imu_).inverse();
+  const tf2::Quaternion world_base_q = world_imu * rotation_base_imu_.inverse();
   const tf2::Matrix3x3 base_imu_basis(rotation_base_imu_);
   const tf2::Vector3 angular = base_imu_basis * tf2::Vector3(gyro[0], gyro[1], gyro[2]);
   const tf2::Vector3 acceleration =
       base_imu_basis * tf2::Vector3(specific_force[0], specific_force[1], specific_force[2]);
   auto &state = chassis_state_;
-  quatToRPY(tf2::toMsg(world_base.getRotation()), state.roll, state.pitch, state.yaw);
-  const tf2::Vector3 z_world = tf2::quatRotate(world_base.getRotation(), tf2::Vector3(0., 0., 1.));
-  const tf2::Vector3 gravity_body = tf2::quatRotate(world_base.getRotation().inverse(), tf2::Vector3(0., 0., 1.));
+  quatToRPY(tf2::toMsg(world_base_q), state.roll, state.pitch, state.yaw);
+  const tf2::Matrix3x3 rotation(world_base_q);
+  for (int row = 0; row < 3; ++row)
+    for (int col = 0; col < 3; ++col)
+      rotation_world_base_(row, col) = rotation[row][col];
+  const Eigen::Vector3d gravity_body = rotation_world_base_.row(2).transpose();
   state.recovery_pitch = std::atan2(-gravity_body.x(), gravity_body.z());
   // Side inclination from gravity stays zero for a sagittal flip beyond 90 degrees.
   state.recovery_roll = std::atan2(gravity_body.y(), std::hypot(gravity_body.x(), gravity_body.z()));
-  state.upright_z = z_world.z();
+  state.upright_z = rotation_world_base_(2, 2);
   state.angular_vel.x = angular.x();
   state.angular_vel.y = angular.y();
   state.angular_vel.z = angular.z();
   state.linear_acc.x = acceleration.x();
   state.linear_acc.y = acceleration.y();
   state.linear_acc.z = acceleration.z();
-  const auto &rotation = world_base.getBasis();
-  for (int row = 0; row < 3; ++row)
-    for (int col = 0; col < 3; ++col)
-      rotation_world_base_(row, col) = rotation[row][col];
-  overturn_ = (std::abs(state.pitch) > .65 || std::abs(state.roll) > .8) && z_world.z() < 0.;
+  overturn_ = (std::abs(state.pitch) > .65 || std::abs(state.roll) > .8) && state.upright_z < 0.;
 
   for (int side = 0; side < 2; ++side)
   {
@@ -318,7 +316,7 @@ void BipedalController::stopping(const ros::Time &time)
   normal_feedback_ = NormalFeedback{};
   balance_mode_ = BalanceMode::SIT_DOWN;
   setStateChange(false);
-  setJointCommands(joint_handles_, {0, 0, {0., 0.}}, {0, 0, {0., 0.}});
+  setJointCommands(joint_handles_, Joint6::Zero());
 
   ROS_INFO("[balance] Controller Stop");
 }
@@ -358,6 +356,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "preload_length", &params.preload_length },
     { "thrust_force", &params.thrust_force },
     { "thrust_length", &params.thrust_length },
+    { "drive_force_ramp", &params.drive_force_ramp },
     { "drive_kp", &params.drive_kp },
     { "drive_kd", &params.drive_kd },
     { "drive_pitch_target", &params.drive_pitch_target },
@@ -365,16 +364,23 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "theta_eq_launch_max", &params.theta_eq_launch_max },
     { "preload_tilt_wait_max", &params.preload_tilt_wait_max },
     { "cone_exit_angle", &params.cone_exit_angle },
+    { "release_time", &params.release_time },
+    { "min_air_time", &params.min_air_time },
     { "tuck_length", &params.tuck_length },
+    { "air_tuck_time", &params.air_tuck_time },
     { "air_extend", &params.air_extend },
     { "air_extend_start", &params.air_extend_start },
     { "air_extend_time", &params.air_extend_time },
     { "air_kp", &params.air_kp },
     { "air_kd", &params.air_kd },
     { "air_theta", &params.air_theta },
+    { "air_theta_vel_gain", &params.air_theta_vel_gain },
+    { "air_theta_time", &params.air_theta_time },
     { "air_theta_kp", &params.air_theta_kp },
     { "air_theta_kd", &params.air_theta_kd },
     { "air_body_kd", &params.air_body_kd },
+    { "air_wheel_kp", &params.air_wheel_kp },
+    { "landing_hold", &params.landing_hold },
     { "landing_v_hold", &params.landing_v_hold },
     { "landing_v_blend", &params.landing_v_blend },
     { "landing_kp_init", &params.landing_kp_init },
@@ -494,7 +500,7 @@ void BipedalController::readVirtualLeg(int side, double pitch_rate, double &carr
   const double hip_rate = joint_handles_[2 * side]->getVelocity();
   const double knee_rate = joint_handles_[2 * side + 1]->getVelocity();
   const auto &pos = vmc.getPos();
-  const Eigen::Matrix2d jacobian = vmc.jacobian();
+  const auto &jacobian = vmc.jacobian();
   const Eigen::Vector2d velocity = jacobian * Eigen::Vector2d(hip_rate, knee_rate);
   chassis.length[side] = pos.L0;
   chassis.dlength[side] = velocity[0];

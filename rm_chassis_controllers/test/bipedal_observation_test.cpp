@@ -128,7 +128,7 @@ protected:
     controller_.action_params_.jump.enabled = true;
     ASSERT_TRUE(configureInstallation());
     stageGain(config.coeffs, config.q, config.r);
-    normal_.reset(new Normal(&controller_, controller_.joint_handles_, {&leg_l_, &leg_r_}, &roll_));
+    normal_.reset(new Normal(&controller_, {&leg_l_, &leg_r_}, &roll_));
     state().linear_acc.z = 9.81;
     prepareCycle();
   }
@@ -219,7 +219,8 @@ protected:
     update.r = r;
     controller_.gain_update_buffer_.writeFromNonRT(update);
   }
-  void execute() { normal_->execute(ros::Time(observation_time_), ros::Duration(state().dt)); }
+  void applyCommands(const Joint6& commands) { setJointCommands(controller_.joint_handles_, commands); }
+  void execute() { applyCommands(normal_->execute(ros::Time(observation_time_), ros::Duration(state().dt))); }
   void reenter() { controller_.setStateChange(false); }
   void jump(bool active = true) { controller_.jumpCmd_ = active; }
   bool jumpCmd() const { return controller_.jumpCmd_; }
@@ -244,7 +245,7 @@ protected:
   void prepareCycle()
   {
     ros::NodeHandle nh("~cycle");
-    controller_.mode_manager_ = std::make_shared<ModeManager>(&controller_, nh, controller_.joint_handles_);
+    controller_.mode_manager_ = std::make_shared<ModeManager>(&controller_, nh);
     ramp_x_.reset(new RampFilter<double>(1., .001));
     ramp_y_.reset(new RampFilter<double>(1., .001));
     ramp_w_.reset(new RampFilter<double>(1., .001));
@@ -807,9 +808,25 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   nh.setParam("jump/enabled", true);
   nh.setParam("jump/preload_length", .16);
   nh.setParam("jump/tuck_length", .12);
+  nh.setParam("jump/drive_force_ramp", .02);
+  nh.setParam("jump/release_time", .03);
+  nh.setParam("jump/min_air_time", .07);
+  nh.setParam("jump/air_tuck_time", .14);
+  nh.setParam("jump/air_theta_time", .16);
+  nh.setParam("jump/air_theta_vel_gain", .04);
+  nh.setParam("jump/air_wheel_kp", .15);
+  nh.setParam("jump/landing_hold", .04);
   ASSERT_TRUE(configureJump(nh));
   EXPECT_DOUBLE_EQ(jumpParams().preload_length, .16);
   EXPECT_DOUBLE_EQ(jumpParams().tuck_length, .12);
+  EXPECT_DOUBLE_EQ(jumpParams().drive_force_ramp, .02);
+  EXPECT_DOUBLE_EQ(jumpParams().release_time, .03);
+  EXPECT_DOUBLE_EQ(jumpParams().min_air_time, .07);
+  EXPECT_DOUBLE_EQ(jumpParams().air_tuck_time, .14);
+  EXPECT_DOUBLE_EQ(jumpParams().air_theta_time, .16);
+  EXPECT_DOUBLE_EQ(jumpParams().air_theta_vel_gain, .04);
+  EXPECT_DOUBLE_EQ(jumpParams().air_wheel_kp, .15);
+  EXPECT_DOUBLE_EQ(jumpParams().landing_hold, .04);
 
   ros::NodeHandle left(nh, "pid_left_leg"), right(nh, "pid_right_leg");
   left.setParam("p", 300.);
@@ -838,10 +855,11 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   observe(10.001);
   execute();
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+  const double gravity = controller_.getModelParams()->f_gravity;
   const double left_pid = 300. * (-.01) + 40. * (.02 - .01 * .001) + 5. * (-.02);
   const double right_pid = 600. * (-.02) + 90. * (.03 - .02 * .001) + 12. * .03;
-  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), JumpParams::kSupportBias + left_pid, 1e-8);
-  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), JumpParams::kSupportBias + right_pid, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity + left_pid, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity + right_pid, 1e-8);
 
   // A changed posture must update Decision before the same-cycle PID evaluation.
   state().pitch = .25;
@@ -861,8 +879,8 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   leg_r_.setGains(0., 0., 0., 10., -10.);
   observe(10.003);
   execute();
-  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), JumpParams::kSupportBias, 1e-8);
-  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), JumpParams::kSupportBias, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity, 1e-8);
 }
 
 TEST_F(BipedalObservationTest, PreloadPostureRoutingUsesCurrentReferenceOnEntry)
@@ -913,7 +931,7 @@ TEST_F(BipedalObservationTest, AirborneZerosWheelsIgnoresSpinningWheelsAndExitsO
   EXPECT_FALSE(normal_->jumpDecision().was_air);
 
   velocities_[4] = velocities_[5] = 100.;
-  for (int k = 47; k <= 62; ++k)
+  for (int k = 47; k <= 72; ++k)
   {
     observe(10. + k * .001);
     for (auto& leg : state().contact.legs)
@@ -923,11 +941,13 @@ TEST_F(BipedalObservationTest, AirborneZerosWheelsIgnoresSpinningWheelsAndExitsO
   EXPECT_LT(std::abs(state().x[V]), .1);
   EXPECT_DOUBLE_EQ(state().x[S], 0.);
   EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
-  EXPECT_DOUBLE_EQ(commands_[4], 0.);
-  EXPECT_DOUBLE_EQ(commands_[5], 0.);
+  EXPECT_TRUE(normal_->jumpDecision().was_air);
+  // Airborne wheel matching gently brakes spinning wheels back toward liftoff speed (~0) within +/-1.0 Nm.
+  EXPECT_NEAR(commands_[4], -1.0, 1e-9);
+  EXPECT_NEAR(commands_[5], -1.0, 1e-9);
 
   // Unconfirmed candidate cannot prematurely trigger LANDING.
-  observe(10.063);
+  observe(10.073);
   for (auto& leg : state().contact.legs)
   { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = false; leg.contact_candidate = true; }
   execute();
@@ -960,7 +980,7 @@ TEST_F(BipedalObservationTest, AirborneWorldSwingCompensatesBodyPitchWithoutRoll
   for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
   jumpLengths(.26, .26);
   observe(10.046); execute();
-  for (int k = 47; k <= 62; ++k)
+  for (int k = 47; k <= 72; ++k)
   {
     observe(10. + k * .001);
     for (auto& leg : state().contact.legs)
@@ -968,12 +988,13 @@ TEST_F(BipedalObservationTest, AirborneWorldSwingCompensatesBodyPitchWithoutRoll
     execute();
   }
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+  ASSERT_TRUE(normal_->jumpDecision().was_air);
   EXPECT_DOUBLE_EQ(commands_[4], 0.);
   EXPECT_DOUBLE_EQ(commands_[5], 0.);
 
   // Apply nonzero roll in flight: AIRBORNE must apply zero roll correction (symmetric F on both legs).
   state().roll = 0.08;
-  observe(10.063);
+  observe(10.073);
   for (auto& leg : state().contact.legs)
   { leg.state = ContactState::AIRBORNE; leg.airborne_candidate = true; leg.contact_candidate = false; }
   execute();
@@ -1009,7 +1030,7 @@ TEST_F(BipedalObservationTest, StabilizeToIdleResetsRollAndSeedsIntegralBumpless
   for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
   jumpLengths(.26, .26);
   observe(10.046); execute();
-  for (int k = 47; k <= 62; ++k)
+  for (int k = 47; k <= 132; ++k)
   {
     observe(10. + k * .001);
     for (auto& leg : state().contact.legs)
@@ -1021,7 +1042,7 @@ TEST_F(BipedalObservationTest, StabilizeToIdleResetsRollAndSeedsIntegralBumpless
   // Confirmed landing, then settle in LANDING for 600 ms until IDLE.
   jumpLengths(.15, .15);
   state().roll = 0.0;
-  for (int k = 63; k <= 700; ++k)
+  for (int k = 133; k <= 760; ++k)
   {
     observe(10. + k * .001);
     execute();
@@ -1226,15 +1247,11 @@ TEST_F(BipedalObservationTest, ProtectToNormalResetsLegIntegralWithoutRollKick)
   observe(10.);
   execute();
   control_toolbox::Pid wheel_l, wheel_r, theta_diff, yaw;
-  std::vector<hardware_interface::JointHandle *> joints;
-  for (auto &handle : handles_)
-    joints.push_back(&handle);
-  Protect protect(&controller_, joints, {&leg_l_, &leg_r_}, {&theta_l_, &theta_r_},
-                  {&wheel_l, &wheel_r}, &theta_diff, &yaw);
+  Protect protect(&controller_, {&leg_l_, &leg_r_}, {&theta_l_, &theta_r_}, {&wheel_l, &wheel_r}, &theta_diff, &yaw);
   controller_.setMode(PROTECT);
   reenter();
   observe(10.001);
-  protect.execute(ros::Time(10.001), ros::Duration(.001));
+  applyCommands(protect.execute(ros::Time(10.001), ros::Duration(.001)));
   ASSERT_EQ(controller_.getBalanceMode(), NORMAL);
   ASSERT_FALSE(controller_.getStateChange());
   // Deliberately leave a prior mechanical-task integral; Normal must reset it.

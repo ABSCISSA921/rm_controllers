@@ -31,12 +31,13 @@ public:
     bool request{ false }, ready{ false }, blocked{ false }, ground_allowed{ false };
     double velocity{ 0.0 }, yaw_rate{ 0.0 }, ordinary_length{ 0.15 }, wheel_radius{ 0.06 };
     double normal_gravity{ 125.0 }, normal_leg_kp{ 700.0 }, normal_leg_ki{ 80.0 }, normal_leg_kd{ 55.0 };
-    double normal_leg_imax{ 10.0 }, roll_force{ 0.0 };
+    double normal_leg_imax{ 10.0 }, normal_leg_imin{ -10.0 }, normal_leg_integral{ 0.0 }, roll_force{ 0.0 };
     Eigen::Vector2d preload_pid_force{ Eigen::Vector2d::Zero() };  // From Normal's existing leg PIDs.
     Eigen::Vector2d turning_force{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d mech_angle{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d filtered_world_rate{ Eigen::Vector2d::Zero() };
     Eigen::Vector4d leg_dq{ Eigen::Vector4d::Zero() };
+    Eigen::Vector2d wheel_dq{ Eigen::Vector2d::Zero() };
     State10 equilibrium{ State10::Zero() };
   };
 
@@ -56,7 +57,7 @@ public:
     Eigen::Vector2d dlength_ref{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d theta_ref{ Eigen::Vector2d::Zero() };
     double landing_blend{ 0.0 };
-    double integral{ 10.0 };
+    double integral{ 0.0 };
   };
 
   struct Output
@@ -93,12 +94,13 @@ private:
   double air_time_{ 0.0 };
   double length_start_time_{ 0.0 };
   double next_request_time_{ -1e9 };
-  double integral_{ 10.0 };
+  double integral_{ 0.0 };
+  double air_speed_{ 0.0 };
   Eigen::Vector2d prev_tp_{ Eigen::Vector2d::Zero() };
-  Eigen::Vector2d prev_F_{ Eigen::Vector2d::Constant(JumpParams::kSupportBias) };
+  Eigen::Vector2d prev_F_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d prev_length_ref_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d length_start_{ Eigen::Vector2d::Zero() };
-  Eigen::Vector2d release_F_{ Eigen::Vector2d::Constant(JumpParams::kSupportBias) };
+  Eigen::Vector2d release_F_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d air_pose_{ Eigen::Vector2d::Zero() };
 };
 }  // namespace rm_chassis_controllers

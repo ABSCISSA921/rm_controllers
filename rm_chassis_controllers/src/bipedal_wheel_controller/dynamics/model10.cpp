@@ -109,6 +109,7 @@ Vec5 residual(const PhysicalModel& p, const std::array<Leg, 2>& legs, Vec5 q, co
   out[4] = p.Izz * yaw_acc - (-fl[0] + fl[1]) * p.Rl;
   return out;
 }
+}  // namespace
 
 State10 poly33Basis(const Eigen::Vector2d& lengths, const Eigen::Matrix2d& domain)
 {
@@ -119,7 +120,6 @@ State10 poly33Basis(const Eigen::Vector2d& lengths, const Eigen::Matrix2d& domai
   b << 1., x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y;
   return b;
 }
-}  // namespace
 
 Input4 staticFeedforward(const PhysicalModel& p)
 {

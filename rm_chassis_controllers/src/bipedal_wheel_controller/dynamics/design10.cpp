@@ -14,14 +14,6 @@ static double maxReal(const Eigen::MatrixXd& a)
     throw std::runtime_error("eigenvalue calculation failed");
   return e.eigenvalues().real().maxCoeff();
 }
-static State10 basis(const Eigen::Vector2d& l, const Eigen::Matrix2d& domain)
-{
-  const Eigen::Vector2d n = (2. * (l - domain.col(0)).array() / (domain.col(1) - domain.col(0)).array() - 1.).matrix();
-  const double x = n[0], y = n[1];
-  State10 b;
-  b << 1., x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y;
-  return b;
-}
 
 Gain10 solveCare(const LinearModel& m, const State10& q, const Input4& r, DesignReport& report)
 {
@@ -79,7 +71,7 @@ GainUpdate designTable(const Config& config, const State10& q, const Input4& r, 
       report.equilibrium_error = std::max(report.equilibrium_error, m.residual.cwiseAbs().maxCoeff());
       const auto k = solveCare(m, q, r, report);
       const int row = 12 * i + j;
-      rows.row(row) = basis(l, d).transpose();
+      rows.row(row) = poly33Basis(l, d).transpose();
       for (int state = 0; state < 10; ++state)
         for (int input = 0; input < 4; ++input)
           ks(row, input + 4 * state) = k(input, state);

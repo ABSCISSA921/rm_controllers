@@ -8,17 +8,16 @@ namespace rm_chassis_controllers
 constexpr double JumpParams::kContactMaxAge, JumpParams::kJointTorqueBudget, JumpParams::kMotorTorqueMax;
 constexpr double JumpParams::kMotorTorqueHighSpeed, JumpParams::kMotorDerateSpeedStart, JumpParams::kMotorDerateSpeedEnd;
 constexpr double JumpParams::kWheelTorqueLimit, JumpParams::kSwingTorqueLimit, JumpParams::kAxialForceMin;
-constexpr double JumpParams::kAxialForceMax, JumpParams::kSupportBias;
+constexpr double JumpParams::kAxialForceMax;
 
 namespace
 {
 constexpr double kPreloadMinTime = 0.04, kPreloadReadyError = 0.015, kPreloadLengthMax = 0.20;
-constexpr double kDriveForceRamp = 0.025, kDriveTimeout = 0.18, kConeFactor = 0.95;
+constexpr double kDriveTimeout = 0.18, kConeFactor = 0.95;
 constexpr double kDriveDiffKp = 18.0, kDriveDiffKd = 1.5;
-constexpr double kReleaseTime = 0.014;
-constexpr double kAirTuckTime = 0.13, kAirThetaTime = 0.18, kAirTpLimit = 3.0, kAirTpSlew = 100.0, kFlightTimeout = 1.0;
-constexpr double kLandingHold = 0.05, kAbortSettleTime = 0.25, kLandingMaxTimeout = 1.0, kGroundTpSlew = 400.0;
-constexpr double kWheelRadiusFallback = 0.06;
+constexpr double kAirTpLimit = 3.0, kAirTpSlew = 100.0, kFlightTimeout = 1.0;
+constexpr double kAirWheelTorqueLimit = 1.0, kAirThetaMax = 0.14;
+constexpr double kAbortSettleTime = 0.25, kLandingMaxTimeout = 1.0, kGroundTpSlew = 400.0;
 
 double bound(double x, double lo, double hi) { return std::max(lo, std::min(hi, x)); }
 
@@ -37,14 +36,19 @@ double dSmoothStep(double x, double duration)
 bool JumpParams::valid() const
 {
   const double positive[] = {
-    cooldown,        preload_length,      thrust_force,          thrust_length,   drive_kp,
-    drive_kd,        theta_eq_launch_max, preload_tilt_wait_max, cone_exit_angle, tuck_length,
-    air_extend,      air_extend_start,    air_extend_time,       air_kp,          air_kd,
-    air_theta_kp,    air_theta_kd,        air_body_kd,           landing_v_hold,  landing_v_blend,
-    landing_kp_init, landing_kd,          landing_shrink_time,   landing_pitch_kd
+    cooldown,        preload_length,      thrust_force,          thrust_length,   drive_force_ramp,
+    drive_kp,        drive_kd,            theta_eq_launch_max,   preload_tilt_wait_max, cone_exit_angle,
+    release_time,    tuck_length,         air_tuck_time,         air_extend,      air_extend_start,
+    air_extend_time, air_kp,              air_kd,                air_theta_time,  air_theta_kp,
+    air_theta_kd,    air_body_kd,         landing_v_hold,        landing_v_blend, landing_kp_init,
+    landing_kd,      landing_shrink_time, landing_pitch_kd
   };
   for (double value : positive)
     if (!std::isfinite(value) || value <= 0.0)
+      return false;
+  const double non_negative[] = { min_air_time, air_theta_vel_gain, air_wheel_kp, landing_hold };
+  for (double value : non_negative)
+    if (!std::isfinite(value) || value < 0.0)
       return false;
   return std::isfinite(drive_pitch_target) && std::isfinite(drive_rate_target) && std::isfinite(air_theta) &&
          preload_length >= 0.11 && preload_length <= kPreloadLengthMax && thrust_length > preload_length &&
@@ -58,12 +62,13 @@ void JumpStateMachine::reset(bool request_level)
   previous_request_ = request_level;
   was_air_ = airborne_confirmed_ = air_extending_ = false;
   phase_time_ = air_time_ = length_start_time_ = 0.0;
-  integral_ = 10.0;
+  integral_ = 0.0;
+  air_speed_ = 0.0;
   prev_tp_.setZero();
-  prev_F_.setConstant(JumpParams::kSupportBias);
+  prev_F_.setZero();
   prev_length_ref_.setZero();
   length_start_.setZero();
-  release_F_.setConstant(JumpParams::kSupportBias);
+  release_F_.setZero();
   air_pose_.setZero();
 }
 
@@ -97,6 +102,8 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
     phase_time_ = 0.0;
     was_air_ = landed_from_air;
     length_start_ = prev_length_ref_;
+    integral_ = landed_from_air ? bound(0.0, cmd.normal_leg_imin, cmd.normal_leg_imax)
+                                : bound(cmd.normal_leg_integral, cmd.normal_leg_imin, cmd.normal_leg_imax);
     if (landed_from_air)
     {
       prev_tp_.setZero();
@@ -111,10 +118,11 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
     phase_ = JumpPhase::PRELOAD;
     phase_time_ = air_time_ = 0.0;
     was_air_ = airborne_confirmed_ = air_extending_ = false;
+    air_speed_ = 0.0;
     prev_tp_.setZero();
-    prev_F_.setConstant(JumpParams::kSupportBias);
-    release_F_.setConstant(JumpParams::kSupportBias);
-    integral_ = cmd.normal_leg_imax;
+    prev_F_.setConstant(cmd.normal_gravity);
+    release_F_.setConstant(cmd.normal_gravity);
+    integral_ = bound(cmd.normal_leg_integral, cmd.normal_leg_imin, cmd.normal_leg_imax);
   }
   else if (active())
     phase_time_ += dt;
@@ -134,7 +142,8 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
     {
       phase_ = JumpPhase::DRIVE;
       phase_time_ = 0.0;
-      prev_tp_.setConstant(0.5 * (prev_tp_[0] + prev_tp_[1]));
+      prev_tp_.setConstant(
+          bound(0.5 * (prev_tp_[0] + prev_tp_[1]), -JumpParams::kSwingTorqueLimit, JumpParams::kSwingTorqueLimit));
     }
     else if (phase_time_ >= params_.preload_tilt_wait_max)
       enterLanding(false);
@@ -149,6 +158,7 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
       phase_ = JumpPhase::AIRBORNE;
       phase_time_ = air_time_ = length_start_time_ = 0.0;
       airborne_confirmed_ = air_extending_ = false;
+      air_speed_ = std::isfinite(state.x[V]) ? state.x[V] : 0.0;
       release_F_ = prev_F_;
       length_start_ = prev_length_ref_;
     }
@@ -157,7 +167,7 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
   {
     if (!airborne_confirmed_)
     {
-      if (both_air && phase_time_ >= kReleaseTime)
+      if (both_air && phase_time_ >= params_.release_time)
       {
         airborne_confirmed_ = was_air_ = true;
         air_time_ = 0.0;
@@ -167,13 +177,13 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
     else
     {
       air_time_ += dt;
-      if (confirmed_any_ground || air_time_ >= kFlightTimeout)
+      if ((confirmed_any_ground && air_time_ >= params_.min_air_time) || air_time_ >= kFlightTimeout)
         enterLanding(true);
     }
   }
   else if (phase_ == JumpPhase::LANDING)
   {
-    const double done_time = was_air_ ? (kLandingHold + params_.landing_shrink_time) : kAbortSettleTime;
+    const double done_time = was_air_ ? (params_.landing_hold + params_.landing_shrink_time) : kAbortSettleTime;
     if ((both_contact && phase_time_ >= done_time) || phase_time_ >= kLandingMaxTimeout)
     {
       phase_ = JumpPhase::IDLE;
@@ -203,19 +213,22 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
         length_start_time_ = phase_time_;
       }
       // Confirmation does not restart the tuck clock. Each new segment begins at the last reference.
-      const double duration = air_extending_ ? params_.air_extend_time : kAirTuckTime;
+      const double duration = air_extending_ ? params_.air_extend_time : params_.air_tuck_time;
       const double target = air_extending_ ? params_.air_extend : params_.tuck_length;
       const double u = (phase_time_ - length_start_time_) / duration;
       const Eigen::Vector2d span = Eigen::Vector2d::Constant(target) - length_start_;
       out.length_ref = length_start_ + smoothStep(u) * span;
       out.dlength_ref = dSmoothStep(u, duration) * span;
-      const double a_th = smoothStep(air_time_ / kAirThetaTime);
-      out.theta_ref = (1.0 - a_th) * air_pose_ + a_th * Eigen::Vector2d::Constant(params_.air_theta);
+      const double a_th = smoothStep(air_time_ / params_.air_theta_time);
+      const double theta_bound = std::max(kAirThetaMax, std::abs(params_.air_theta));
+      const double air_theta_target =
+          bound(params_.air_theta + params_.air_theta_vel_gain * air_speed_, -theta_bound, theta_bound);
+      out.theta_ref = (1.0 - a_th) * air_pose_ + a_th * Eigen::Vector2d::Constant(air_theta_target);
       break;
     }
     case JumpPhase::LANDING:
     {
-      const double hold = was_air_ ? kLandingHold : 0.0;
+      const double hold = was_air_ ? params_.landing_hold : 0.0;
       const double shrink = was_air_ ? params_.landing_shrink_time : kAbortSettleTime;
       const double u = std::max(0.0, phase_time_ - hold) / shrink;
       const Eigen::Vector2d span = Eigen::Vector2d::Constant(cmd.ordinary_length) - length_start_;
@@ -230,7 +243,7 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
   out.active = active();
   out.was_air = was_air_;
   out.ground_control =
-      (phase_ == JumpPhase::PRELOAD) || (phase_ == JumpPhase::LANDING && (!was_air_ || phase_time_ >= kLandingHold));
+      (phase_ == JumpPhase::PRELOAD) || (phase_ == JumpPhase::LANDING && (!was_air_ || phase_time_ >= params_.landing_hold));
   out.integrate_position = (phase_ == JumpPhase::PRELOAD || phase_ == JumpPhase::LANDING);
   out.landing_active = (phase_ == JumpPhase::LANDING && was_air_);
   if (out.landing_active)
@@ -332,7 +345,7 @@ JumpStateMachine::Output JumpStateMachine::computeCommand(const ChassisState& st
     return {};
 
   const double dt = std::isfinite(state.dt) && state.dt > 0.0 ? state.dt : 0.001;
-  const double wheel_r = cmd.wheel_radius > 0.0 ? cmd.wheel_radius : kWheelRadiusFallback;
+  const double wheel_r = cmd.wheel_radius;
   const Eigen::Vector2d &L = state.length, &dL = state.dlength, &rate = cmd.filtered_world_rate, &mech = cmd.mech_angle;
   const Eigen::Vector2d theta(state.x[THETA_L], state.x[THETA_R]);
   const double pitch = state.x[BODY_PITCH], dp = state.x[BODY_RATE];
@@ -349,12 +362,13 @@ JumpStateMachine::Output JumpStateMachine::computeCommand(const ChassisState& st
   if (decision.phase == JumpPhase::PRELOAD)
   {
     for (int side = 0; side < 2; ++side)
-      F[side] = JumpParams::kSupportBias / std::max(0.6, std::cos(mech[side])) + cmd.preload_pid_force[side];
+      F[side] = cmd.normal_gravity / std::max(0.6, std::cos(mech[side])) + cmd.preload_pid_force[side];
   }
   else if (decision.phase == JumpPhase::DRIVE)
   {
-    const double ramp = smoothStep((phase_time_ + dt) / kDriveForceRamp);
-    F.setConstant(std::min(cone, JumpParams::kSupportBias + ramp * (params_.thrust_force - JumpParams::kSupportBias)));
+    const double ramp = smoothStep((phase_time_ + dt) / params_.drive_force_ramp);
+    const double start_force = std::min(cmd.normal_gravity, params_.thrust_force);
+    F.setConstant(std::min(cone, start_force + ramp * (params_.thrust_force - start_force)));
     const double drive_body = bound(
         params_.drive_kp * (pitch - params_.drive_pitch_target) + params_.drive_kd * (dp - params_.drive_rate_target),
         -JumpParams::kSwingTorqueLimit, JumpParams::kSwingTorqueLimit);
@@ -365,14 +379,18 @@ JumpStateMachine::Output JumpStateMachine::computeCommand(const ChassisState& st
   else if (decision.phase == JumpPhase::AIRBORNE)
   {
     const double body_tp = params_.air_body_kd * dp;
+    const double target_wheel_dq = air_speed_ / wheel_r;
+    const Eigen::Vector2d air_tw(
+        bound(params_.air_wheel_kp * (target_wheel_dq - cmd.wheel_dq[0]), -kAirWheelTorqueLimit, kAirWheelTorqueLimit),
+        bound(params_.air_wheel_kp * (target_wheel_dq - cmd.wheel_dq[1]), -kAirWheelTorqueLimit, kAirWheelTorqueLimit));
     if (!decision.was_air)
     {
-      const double a = smoothStep(phase_time_ / kReleaseTime);
+      const double a = smoothStep(phase_time_ / params_.release_time);
       for (int side = 0; side < 2; ++side)
       {
         const double air_f = params_.air_kp * (Lref[side] - L[side]) + params_.air_kd * (dLref[side] - dL[side]);
         F[side] = (1.0 - a) * release_F_[side] + a * air_f;
-        tw[side] = (1.0 - a) * ground_tw[side];
+        tw[side] = (1.0 - a) * ground_tw[side] + a * air_tw[side];
       }
       tp.setConstant(bound(body_tp, -kAirTpLimit, kAirTpLimit));
     }
@@ -385,7 +403,7 @@ JumpStateMachine::Output JumpStateMachine::computeCommand(const ChassisState& st
                              params_.air_theta_kd * rate[side],
                          -kAirTpLimit, kAirTpLimit);
       }
-      tw.setZero();
+      tw = air_tw;
     }
   }
   else if (decision.phase == JumpPhase::LANDING)
@@ -393,8 +411,9 @@ JumpStateMachine::Output JumpStateMachine::computeCommand(const ChassisState& st
     const double a = decision.landing_blend, w = decision.was_air ? (1.0 - a) : 0.0;
     const double kp_eff = cmd.normal_leg_kp + w * (params_.landing_kp_init - cmd.normal_leg_kp);
     const double kd_eff = cmd.normal_leg_kd + (1.0 - a) * (params_.landing_kd - cmd.normal_leg_kd);
-    const double support = cmd.normal_gravity + (1.0 - a) * (JumpParams::kSupportBias - cmd.normal_gravity);
-    integral_ = bound(integral_ + cmd.normal_leg_ki * (Lref.mean() - L.mean()) * dt, 0.0, cmd.normal_leg_imax);
+    const double support = cmd.normal_gravity;
+    integral_ = bound(integral_ + cmd.normal_leg_ki * (Lref.mean() - L.mean()) * dt, cmd.normal_leg_imin,
+                      cmd.normal_leg_imax);
     for (int side = 0; side < 2; ++side)
     {
       F[side] = support / std::max(0.6, std::cos(mech[side])) + kp_eff * (Lref.mean() - L.mean()) + a * integral_ -

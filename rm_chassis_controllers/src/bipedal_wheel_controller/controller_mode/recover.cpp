@@ -7,16 +7,13 @@
 
 namespace rm_chassis_controllers
 {
-Recover::Recover(BipedalControllerInterface *controller_,
-                 const std::vector<hardware_interface::JointHandle *> &joint_handles,
-                 const std::vector<control_toolbox::Pid *> &pid_legs,
+Recover::Recover(BipedalController *controller_, const std::vector<control_toolbox::Pid *> &pid_legs,
                  const std::vector<control_toolbox::Pid *> &pid_thetas, control_toolbox::Pid *pid_theta_diff)
-    : ModeBase(controller_), joint_handles_(joint_handles), pid_legs_(pid_legs), pid_thetas_(pid_thetas),
-      pid_theta_diff_(pid_theta_diff)
+    : ModeBase(controller_), pid_legs_(pid_legs), pid_thetas_(pid_thetas), pid_theta_diff_(pid_theta_diff)
 {
 }
 
-void Recover::execute(const ros::Time &time, const ros::Duration &period)
+Joint6 Recover::execute(const ros::Time &time, const ros::Duration &period)
 {
   if (!controller->getStateChange())
   {
@@ -31,8 +28,8 @@ void Recover::execute(const ros::Time &time, const ros::Duration &period)
     controller->setStateChange(true);
   }
   const auto &chassis_state = controller->getChassisState();
-  auto &left_leg_state = controller->getLegState(LEFT);
-  auto &right_leg_state = controller->getLegState(RIGHT);
+  const auto &left_leg_state = controller->getLegState(LEFT);
+  const auto &right_leg_state = controller->getLegState(RIGHT);
   const auto &left_pos = left_leg_state.vmc->getPos();
   const auto &right_pos = right_leg_state.vmc->getPos();
   const auto &left_spd = left_leg_state.vmc->getSpd();
@@ -132,8 +129,6 @@ void Recover::execute(const ros::Time &time, const ros::Duration &period)
       }
     }
   }
-  setJointCommands(joint_handles_, left_cmd, right_cmd);
-
   // Exit
   if (abs(chassis_state.pitch) < 0.2 && chassis_state.linear_acc.z > 5.0 && !controller->getOverturn())
   {
@@ -142,6 +137,7 @@ void Recover::execute(const ros::Time &time, const ros::Duration &period)
     controller->clearRecoveryFlag();
     ROS_INFO("[balance] Exit RECOVER");
   }
+  return jointCommands(left_cmd, right_cmd);
 }
 
 void Recover::detectChassisStateToRecover(const ChassisState &chassis_state)

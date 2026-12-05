@@ -36,6 +36,8 @@ protected:
     cmd.normal_leg_ki = 80.0;
     cmd.normal_leg_kd = 55.0;
     cmd.normal_leg_imax = 10.0;
+    cmd.normal_leg_imin = -10.0;
+    cmd.normal_leg_integral = 0.0;
     s.velocity_valid = true;
     s.length.setConstant(0.12);
     s.dt = 0.001;
@@ -82,7 +84,7 @@ protected:
     tick();
     ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
     contact(ContactState::AIRBORNE);
-    tick(14);
+    tick(25);
     ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
     ASSERT_TRUE(out.was_air);
   }
@@ -141,7 +143,7 @@ TEST_F(JumpTest, PreloadAndAirborneRetractionUseIndependentTargets)
   tick();
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
   contact(ContactState::AIRBORNE);
-  tick(14);
+  tick(25);
   ASSERT_TRUE(out.was_air);
   tick(120);
   EXPECT_NEAR(out.length_ref[0], p.tuck_length, 1e-12);
@@ -168,7 +170,10 @@ TEST_F(JumpTest, DelayedTakeoffKeepsWaitingBeforeConfirmedFlightAndLanding)
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
   ASSERT_TRUE(out.was_air);
 
+  // Touchdown inside kMinAirTime (60 ms) is ignored; once air_time >= 60 ms it enters LANDING.
   contact(ContactState::CONTACT);
+  tick(59);
+  EXPECT_EQ(out.phase, JumpPhase::AIRBORNE);
   tick();
   EXPECT_EQ(out.phase, JumpPhase::LANDING);
   EXPECT_TRUE(out.entered_landing);
@@ -198,7 +203,7 @@ TEST_F(JumpTest, PreloadReadinessUsesCurrentPostureReferenceBeforeForceControl)
 
 TEST_F(JumpTest, AirborneTuckContinuesAcrossEarlyAndDelayedConfirmation)
 {
-  for (int confirmation_tick : { 1, 14, 50, 100, 160 })
+  for (int confirmation_tick : { 1, 25, 50, 100, 160 })
   {
     SCOPED_TRACE(confirmation_tick);
     fsm.reset(false);
@@ -269,7 +274,7 @@ TEST_F(JumpTest, EarlyAirExtensionStartsFromPreviousReferenceBeforeTuckCompletes
 TEST_F(JumpTest, LandingHoldsPreviousReferenceAndReturnsToCurrentNormalTarget)
 {
   enterAirborne();
-  tick(50, false);
+  tick(60, false);
   const Eigen::Vector2d previous = out.length_ref;
   s.length << 0.30, 0.32;
   contact(ContactState::CONTACT);
@@ -355,8 +360,9 @@ TEST_F(JumpTest, TapRequestCompletesFullFlightAnd250msFilteredIdleDwell)
   tick();
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
   contact(ContactState::AIRBORNE);
-  tick(14);
+  tick(25);
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  tick(60);
 
   s.length.setConstant(0.14);
   contact(ContactState::CONTACT);
@@ -400,8 +406,9 @@ TEST_F(JumpTest, MovingJumpAdmitsWithoutBrakingAndHoldsLandingKfVelocity)
   s.length.setConstant(0.255);
   tick();
   contact(ContactState::AIRBORNE);
-  tick(14);
+  tick(25);
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  tick(60);
 
   // During landing v_hold (0.08 s), v_ref tracks current KF speed v without braking spike.
   s.length.setConstant(0.14);
@@ -487,16 +494,16 @@ TEST_F(JumpTest, AirborneUnloadWheelZeroAndZeroRollAndPitchCompensated)
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
   EXPECT_FALSE(out.was_air);
 
-  // During initial 14 ms unload in AIRBORNE: Tw is smoothly unloaded toward 0.
+  // During initial 25 ms unload in AIRBORNE: Tw is smoothly unloaded toward air_tw (0 for v=0).
   lqr_u << 2.0, -2.0, 0.0, 0.0;
   cmd.roll_force = 0.0;
-  tick(7);
+  tick(12);
   auto rel_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
   EXPECT_LT(std::abs(rel_out.tw[0]), 2.0);
   EXPECT_GT(std::abs(rel_out.tw[0]), 0.1);
 
   contact(ContactState::AIRBORNE);
-  tick(8);
+  tick(13);
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
   EXPECT_TRUE(out.was_air);
 
@@ -559,15 +566,15 @@ TEST_F(JumpTest, TimeBasedAirborneTuckAndExtendIsSmoothAndImuDriftFree)
       leg.airborne_candidate = true;
       leg.contact_candidate = false;
     }
-    for (int i = 0; i < 14; ++i)
+    for (int i = 0; i < 25; ++i)
       stepOne();
     // After tuck (0.13 s) completes and before extend begins (0.135 s), Lref reaches tuck_length;
     // after extend window (0.135 + 0.17 = 0.305 s), Lref reaches air_extend.
     double lref_tuck = 0.0, lref_extend = 0.0;
-    for (int i = 0; i < 120; ++i)
+    for (int i = 0; i < 110; ++i)
     {
       const auto res = stepOne();
-      if (i == 119)
+      if (i == 109)
         lref_tuck = res.length_ref.mean();
     }
     for (int i = 0; i < 200; ++i)
@@ -590,6 +597,7 @@ TEST_F(JumpTest, TimeBasedAirborneTuckAndExtendIsSmoothAndImuDriftFree)
 TEST_F(JumpTest, LandingCompletesSmoothlyToIdleWithMaxTimeoutFallback)
 {
   enterAirborne();
+  tick(60);
   s.length.setConstant(0.14);
   contact(ContactState::CONTACT);
   tick();
@@ -619,6 +627,99 @@ TEST_F(JumpTest, LandingCompletesSmoothlyToIdleWithMaxTimeoutFallback)
   EXPECT_TRUE(out.returned_idle);
 }
 
+TEST_F(JumpTest, PreloadDriveAndLandingHonorNormalGravityAndSymmetricIntegral)
+{
+  p.preload_tilt_wait_max = 0.05;
+  fsm.configure(p);
+  cmd.normal_gravity = 90.0;
+  cmd.normal_leg_imax = 50.0;
+  cmd.normal_leg_imin = -50.0;
+  cmd.normal_leg_integral = -25.0;
+  cmd.ordinary_length = 0.15;
+  s.length.setConstant(0.18);
+  cmd.request = true;
+
+  tick(1, false);
+  ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+  const auto preload_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(preload_out.motor_force[0] + springs[0], 90.0, 1e-9);
+  EXPECT_NEAR(preload_out.motor_force[1] + springs[1], 90.0, 1e-9);
+
+  // Timeout aborts to LANDING without resetting integral to +imax, and LANDING uses normal_gravity
+  // while integrating symmetrically within [normal_leg_imin, normal_leg_imax].
+  tick(50, false);
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_FALSE(out.was_air);
+  EXPECT_NEAR(out.integral, -25.0, 1e-9);
+  const auto abort_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  const double expected_landing_f = 90.0 + cmd.normal_leg_kp * (out.length_ref.mean() - s.length.mean());
+  EXPECT_NEAR(abort_out.motor_force[0] + springs[0], expected_landing_f, 1e-9);
+  tick(10, true);
+  EXPECT_LT(out.integral, -25.0);
+  EXPECT_GE(out.integral, cmd.normal_leg_imin);
+
+  // DRIVE thrust ramp starts from normal_gravity.
+  fsm.reset(false);
+  cmd.time += p.cooldown + 0.1;
+  s.length.setConstant(p.preload_length);
+  cmd.request = false;
+  tick(1, false);
+  cmd.request = true;
+  tick(41, false);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+  const auto drive_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  const double ramp_u = 0.001 / 0.015;
+  const double expected_drive_f = 90.0 + (ramp_u * ramp_u * (3.0 - 2.0 * ramp_u)) * (p.thrust_force - 90.0);
+  EXPECT_NEAR(drive_out.motor_force[0] + springs[0], expected_drive_f, 1e-6);
+}
+
+TEST_F(JumpTest, PreloadToDriveClampsOversizedTpAndAirborneMatchesWheelSpeedAndTheta)
+{
+  // Oversized negative PRELOAD Tp (-25 Nm) must be clamped to -kSwingTorqueLimit on PRELOAD -> DRIVE.
+  cmd.request = true;
+  lqr_u << 0.0, 0.0, -25.0, -25.0;
+  tick(40);
+  ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+  lqr_u.setZero();
+  cmd.time += s.dt;
+  s.contact.sample_time = cmd.time - s.dt;
+  out = fsm.stepPhase(s, cmd);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+  const auto drive_first = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_GE(drive_first.tp[0], -JumpParams::kSwingTorqueLimit - 1e-9);
+  EXPECT_GE(drive_first.tp[1], -JumpParams::kSwingTorqueLimit - 1e-9);
+
+  // Moving jump latches liftoff horizontal speed (+2.2 m/s) for airborne wheel speed matching
+  // and velocity-adaptive air_theta target.
+  p.air_theta = 0.03;
+  fsm.configure(p);
+  fsm.reset(false);
+  cmd.time += p.cooldown + 0.1;
+  s.length.setConstant(p.preload_length);
+  s.x[V] = 2.2;
+  cmd.velocity = 2.2;
+  cmd.request = false;
+  tick();
+  enterDrive();
+  s.length.setConstant(p.thrust_length + 0.005);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  contact(ContactState::AIRBORNE);
+  tick(25);
+  ASSERT_TRUE(out.was_air);
+
+  // Wheels slowed by gearbox drag below 2.2 / 0.06 = 36.67 rad/s receive bounded positive matching torque.
+  cmd.wheel_dq << 20.0, 35.0;
+  const auto moving_air = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(moving_air.tw[0], 1.0, 1e-9);
+  EXPECT_NEAR(moving_air.tw[1], 0.12 * (2.2 / 0.06 - 35.0), 1e-9);
+
+  // After air_theta ramp (180 ms), theta_ref approaches 0.03 + 0.03 * 2.2 = 0.096 rad.
+  tick(180);
+  EXPECT_NEAR(out.theta_ref[0], 0.096, 1e-6);
+  EXPECT_NEAR(out.theta_ref[1], 0.096, 1e-6);
+}
+
 TEST_F(JumpTest, InvalidSlimParametersRejected)
 {
   JumpParams bad = p;
@@ -639,6 +740,87 @@ TEST_F(JumpTest, InvalidSlimParametersRejected)
   bad = p;
   bad.air_extend_time = 0.0;
   EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.drive_force_ramp = 0.0;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.release_time = 0.0;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_tuck_time = 0.0;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_theta_time = 0.0;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.min_air_time = -0.01;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_theta_vel_gain = -0.01;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.air_wheel_kp = -0.01;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.landing_hold = -0.01;
+  EXPECT_FALSE(bad.valid());
+
+  // Non-negative optional masks/gains accept zero.
+  JumpParams zero_ok = p;
+  zero_ok.min_air_time = 0.0;
+  zero_ok.air_theta_vel_gain = 0.0;
+  zero_ok.air_wheel_kp = 0.0;
+  zero_ok.landing_hold = 0.0;
+  EXPECT_TRUE(zero_ok.valid());
+}
+
+TEST_F(JumpTest, ConfigurableTimingAndAirGainsControlStateMachine)
+{
+  p.drive_force_ramp = 0.030;
+  p.release_time = 0.010;
+  p.min_air_time = 0.020;
+  p.air_tuck_time = 0.080;
+  p.air_theta_time = 0.050;
+  p.air_theta = 0.02;
+  p.air_theta_vel_gain = 0.04;
+  p.air_wheel_kp = 0.20;
+  p.landing_hold = 0.020;
+  fsm.configure(p);
+  fsm.reset(false);
+
+  s.x[V] = 1.5;
+  cmd.velocity = 1.5;
+  enterDrive();
+  const auto drive_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  const double ramp_u = 0.001 / 0.030;
+  const double expected_drive_f =
+      cmd.normal_gravity + (ramp_u * ramp_u * (3.0 - 2.0 * ramp_u)) * (p.thrust_force - cmd.normal_gravity);
+  EXPECT_NEAR(drive_out.motor_force[0] + springs[0], expected_drive_f, 1e-6);
+
+  // Release confirms after custom release_time (10 ms) and matches wheel speed with custom air_wheel_kp.
+  s.length.setConstant(p.thrust_length + 0.005);
+  tick();
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  contact(ContactState::AIRBORNE);
+  tick(9);
+  EXPECT_FALSE(out.was_air);
+  tick(1);
+  ASSERT_TRUE(out.was_air);
+
+  cmd.wheel_dq << 24.0, 24.0;
+  const auto air_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(air_out.tw[0], 0.20 * (1.5 / 0.06 - 24.0), 1e-9);
+
+  // Touchdown ignored before min_air_time (20 ms) and accepted at 20 ms; landing hold finishes at 20 ms.
+  tick(19);
+  contact(ContactState::CONTACT);
+  EXPECT_EQ(out.phase, JumpPhase::AIRBORNE);
+  tick(1);
+  ASSERT_EQ(out.phase, JumpPhase::LANDING);
+  tick(19);
+  EXPECT_FALSE(out.ground_control);
+  tick(1);
+  EXPECT_TRUE(out.ground_control);
 }
 
 VelocityKalmanFilter::Input velocityInput()

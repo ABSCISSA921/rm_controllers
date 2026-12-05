@@ -9,14 +9,11 @@
 #include <rm_msgs/LeggedChassisStatus.h>
 #include <rm_msgs/LeggedLQRStatus.h>
 #include <rm_msgs/LeggedUpstairStatus.h>
-#include <rm_common/filters/lp_filter.h>
 #include <control_toolbox/pid.h>
 #include <controller_interface/multi_interface_controller.h>
-#include <geometry_msgs/TwistStamped.h>
 #include <geometry_msgs/Vector3.h>
 #include <hardware_interface/imu_sensor_interface.h>
 #include <hardware_interface/joint_command_interface.h>
-#include <std_msgs/Float64.h>
 #include <std_msgs/Bool.h>
 #include <std_srvs/Trigger.h>
 #include <tf2/LinearMath/Quaternion.h>
@@ -31,44 +28,43 @@
 #include "bipedal_wheel_controller/definitions.h"
 #include "bipedal_wheel_controller/controller_mode/mode_manager.h"
 #include "bipedal_wheel_controller/vmc/VMC.h"
-#include "bipedal_wheel_controller/controller_interface.h"
 
 namespace rm_chassis_controllers
 {
 using Eigen::Matrix;
 
 class BipedalController : public ChassisBase<rm_control::RobotStateInterface, hardware_interface::ImuSensorInterface,
-                                             hardware_interface::EffortJointInterface>,
-                          public BipedalControllerInterface
+                                             hardware_interface::EffortJointInterface>
 {
 public:
   BipedalController() = default;
-  const Config &getLqrConfig() const override { return lqr_config_; }
-  const ControlParams &getActionParams() const override { return action_params_; }
-  int getBalanceMode() const override { return balance_mode_; }
+  const Config &getLqrConfig() const { return lqr_config_; }
+  const ControlParams &getActionParams() const { return action_params_; }
+  int getBalanceMode() const { return balance_mode_; }
   bool init(hardware_interface::RobotHW *robot_hw, ros::NodeHandle &root_nh, ros::NodeHandle &controller_nh) override;
   void moveJoint(const ros::Time &time, const ros::Duration &period) override;
   void starting(const ros::Time &time) override;
   void stopping(const ros::Time &time) override;
-  // BipedalControllerInterface implementations
-  bool getOverturn() const override { return overturn_; }
-  bool getStateChange() const override { return balance_state_changed_; }
-  bool getCompleteStand() const override { return complete_stand_; }
-  const std::shared_ptr<ModelParams>& getModelParams() const override { return model_params_; }
-  const std::shared_ptr<LegStateThresholdParams>& getLegThresholdParams() const override { return leg_threshold_params_; }
-  const std::shared_ptr<ChassisGeometryParams>& getChassisGeometryParams() const override { return chassis_geometry_params_; }
-  int getBaseState() const override { return state_; }
-  geometry_msgs::Vector3 getVelCmd() override { return vel_cmd_; }
-  inline const ChassisState& getChassisState() override { return chassis_state_; };
-  inline LegState& getLegState(Side side) override { return leg_state_[side]; };
-  inline void setStateChange(bool state) override { balance_state_changed_ = state; }
-  inline void setCompleteStand(bool state) override { complete_stand_ = state; }
-  void setMode(int mode) override { balance_mode_ = mode; }
-  inline void clearRecoveryFlag() override { overturn_ = false; }
-  double f_spring_force(double L0) override;
-  void pubLegLenStatus(const bool& upstair_flag) override;
-  void setRecoveryLegSpdTurnback(bool recovery_leg_spd_turnback) override { recovery_leg_spd_turnback_ = recovery_leg_spd_turnback; }
-  bool getRecoveryLegSpdTurnback() const override { return recovery_leg_spd_turnback_.load(std::memory_order_acquire);}
+  bool getOverturn() const { return overturn_; }
+  bool getStateChange() const { return balance_state_changed_; }
+  bool getCompleteStand() const { return complete_stand_; }
+  const std::shared_ptr<ModelParams>& getModelParams() const { return model_params_; }
+  const std::shared_ptr<LegStateThresholdParams>& getLegThresholdParams() const { return leg_threshold_params_; }
+  const std::shared_ptr<ChassisGeometryParams>& getChassisGeometryParams() const { return chassis_geometry_params_; }
+  int getBaseState() const { return state_; }
+  geometry_msgs::Vector3 getVelCmd() const { return vel_cmd_; }
+  const ChassisState& getChassisState() const { return chassis_state_; }
+  const LegState& getLegState(Side side) const { return leg_state_[side]; }
+  inline void setStateChange(bool state) { balance_state_changed_ = state; }
+  inline void setCompleteStand(bool state) { complete_stand_ = state; }
+  void setMode(int mode) { balance_mode_ = mode; }
+  inline void clearRecoveryFlag() { overturn_ = false; }
+  double getJointVelocity(int index) const { return joint_handles_[index]->getVelocity(); }
+  double getWheelVelocity(Side side) const { return joint_handles_[4 + side]->getVelocity(); }
+  double f_spring_force(double L0);
+  void pubLegLenStatus(const bool& upstair_flag);
+  void setRecoveryLegSpdTurnback(bool recovery_leg_spd_turnback) { recovery_leg_spd_turnback_ = recovery_leg_spd_turnback; }
+  bool getRecoveryLegSpdTurnback() const { return recovery_leg_spd_turnback_.load(std::memory_order_acquire); }
 protected:
   void readVirtualLeg(int side, double pitch_rate, double &carrier_rate);
   void observe(double pitch_rate, const Eigen::Vector2d &carrier_rates);
@@ -158,7 +154,6 @@ private:
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedChassisMode>> legged_chassis_mode_pub_;
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedChassisStatus>> legged_chassis_status_pub_;
   std::shared_ptr<realtime_tools::RealtimePublisher<rm_msgs::LeggedLQRStatus>> lqr_status_pub_;
-  ros::Time cmd_update_time_;
   double last_yaw_command_{0.};
   double last_status_time_{-1.};
   uint64_t status_cycle_seq_{0}; // Per controller instance; deliberately retained across stop/start.

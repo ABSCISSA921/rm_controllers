@@ -20,6 +20,7 @@ struct DesignReport
 Input4 staticFeedforward(const PhysicalModel& p);
 State10 staticEquilibrium(const PhysicalModel& p, const Eigen::Vector2d& lengths, const Input4& uff);
 LinearModel linearModel(const PhysicalModel& p, const Eigen::Vector2d& lengths);
+State10 poly33Basis(const Eigen::Vector2d& lengths, const Eigen::Matrix2d& domain);
 Gain10 solveCare(const LinearModel& m, const State10& q, const Input4& r, DesignReport& report);
 GainUpdate designTable(const Config& config, const State10& q, const Input4& r, DesignReport& report);
 // Runtime evaluation uses the supplied lengths directly, without domain or finite-value rejection.
