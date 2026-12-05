@@ -31,6 +31,7 @@ void AttitudeEstimator::reset()
   orientation_.setIdentity();
   yaw_rate_filtered_ = 0.;
   yaw_accel_filtered_ = 0.;
+  accel_gate_filtered_ = 1.;
 }
 
 Eigen::Quaterniond AttitudeEstimator::update(const Input& input)
@@ -41,11 +42,17 @@ Eigen::Quaterniond AttitudeEstimator::update(const Input& input)
   }
 
   const Eigen::Vector3d& omega = input.angular_velocity_base;
+  const Eigen::Vector3d accel = input.specific_force_base - omega.cross(omega.cross(input.imu_position_base));
+  const double accel_norm = accel.norm();
   if (!initialized_)
   {
     orientation_ = input.measured_world_base.normalized();
     yaw_rate_filtered_ = omega.z();
     yaw_accel_filtered_ = 0.;
+    accel_gate_filtered_ = input.gravity > 0.
+                               ? rampGate(std::abs(accel_norm - input.gravity) / input.gravity, params_.accel_error_low,
+                                          params_.accel_error_high)
+                               : 1.;
     initialized_ = true;
     return orientation_;
   }
@@ -70,16 +77,20 @@ Eigen::Quaterniond AttitudeEstimator::update(const Input& input)
   }
   const Eigen::Quaterniond predicted = (orientation_ * delta_q).normalized();
 
-  const Eigen::Vector3d accel = input.specific_force_base - omega.cross(omega.cross(input.imu_position_base));
-
-  const double accel_norm = accel.norm();
   double gain = 0.;
   if (params_.accel_gain_rate > 0. && accel_norm > 1e-6 && input.gravity > 0. && dt > 0.)
   {
     const double accel_error = std::abs(accel_norm - input.gravity) / input.gravity;
-    const double gate = rampGate(accel_error, params_.accel_error_low, params_.accel_error_high) *
-                        rampGate(std::abs(yaw_accel_filtered_), params_.yaw_accel_gate_low, params_.yaw_accel_gate_high);
-    gain = -std::expm1(-params_.accel_gain_rate * dt) * gate;
+    const double raw_accel_gate = rampGate(accel_error, params_.accel_error_low, params_.accel_error_high);
+    const double accel_gate_denom = params_.accel_gate_filter_tau + dt;
+    const double accel_gate_alpha = accel_gate_denom > 0. ? dt / accel_gate_denom : 1.;
+    accel_gate_filtered_ += accel_gate_alpha * (raw_accel_gate - accel_gate_filtered_);
+    const double spin_blend = rampGate(std::abs(yaw_rate_filtered_), params_.spin_rate_low, params_.spin_rate_high);
+    const double spin_scale = params_.spin_gain_scale + (1. - params_.spin_gain_scale) * spin_blend;
+    const double gate =
+        accel_gate_filtered_ *
+        rampGate(std::abs(yaw_accel_filtered_), params_.yaw_accel_gate_low, params_.yaw_accel_gate_high);
+    gain = -std::expm1(-params_.accel_gain_rate * spin_scale * dt) * gate;
   }
 
   if (gain > 0.)

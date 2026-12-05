@@ -17,9 +17,13 @@ AttitudeEstimator::Params attitudeTestParams()
   params.accel_gain_rate = 0.24;
   params.accel_error_low = 0.3;
   params.accel_error_high = 0.5;
+  params.accel_gate_filter_tau = 0.4;
   params.yaw_accel_gate_low = 2.0;
   params.yaw_accel_gate_high = 5.0;
   params.yaw_accel_filter_tau = 0.02;
+  params.spin_rate_low = 3.0;
+  params.spin_rate_high = 8.0;
+  params.spin_gain_scale = 0.10;
   return params;
 }
 
@@ -29,9 +33,13 @@ void setAttitudeTestParams(ros::NodeHandle& nh, const AttitudeEstimator::Params&
   nh.setParam("attitude_estimator/accel_gain_rate", params.accel_gain_rate);
   nh.setParam("attitude_estimator/accel_error_low", params.accel_error_low);
   nh.setParam("attitude_estimator/accel_error_high", params.accel_error_high);
+  nh.setParam("attitude_estimator/accel_gate_filter_tau", params.accel_gate_filter_tau);
   nh.setParam("attitude_estimator/yaw_accel_gate_low", params.yaw_accel_gate_low);
   nh.setParam("attitude_estimator/yaw_accel_gate_high", params.yaw_accel_gate_high);
   nh.setParam("attitude_estimator/yaw_accel_filter_tau", params.yaw_accel_filter_tau);
+  nh.setParam("attitude_estimator/spin_rate_low", params.spin_rate_low);
+  nh.setParam("attitude_estimator/spin_rate_high", params.spin_rate_high);
+  nh.setParam("attitude_estimator/spin_gain_scale", params.spin_gain_scale);
   nh.setParam("centripetal_radius_x", radius_x);
 }
 
@@ -1824,9 +1832,13 @@ TEST_F(BipedalObservationTest, ImuConfigurationRequiresSharedRadiusAndAttitudePa
                              "attitude_estimator/accel_gain_rate",
                              "attitude_estimator/accel_error_low",
                              "attitude_estimator/accel_error_high",
+                             "attitude_estimator/accel_gate_filter_tau",
                              "attitude_estimator/yaw_accel_gate_low",
                              "attitude_estimator/yaw_accel_gate_high",
                              "attitude_estimator/yaw_accel_filter_tau",
+                             "attitude_estimator/spin_rate_low",
+                             "attitude_estimator/spin_rate_high",
+                             "attitude_estimator/spin_gain_scale",
                              "centripetal_radius_x" };
   for (const char* name : required)
   {
@@ -1850,9 +1862,13 @@ TEST_F(BipedalObservationTest, AttitudeConfigurationUsesSuppliedValues)
   params.accel_gain_rate = 0.7;
   params.accel_error_low = 0.05;
   params.accel_error_high = 0.25;
+  params.accel_gate_filter_tau = 0.3;
   params.yaw_accel_gate_low = 0.4;
   params.yaw_accel_gate_high = 1.2;
   params.yaw_accel_filter_tau = 0.04;
+  params.spin_rate_low = 2.5;
+  params.spin_rate_high = 6.5;
+  params.spin_gain_scale = 0.15;
   // Explicit TF x coordinate, tuned radius, zero radius, then disabled filtering.
   const double radii[] = { 0.2, 0.12, 0., 0. };
   for (int scenario = 0; scenario < 4; ++scenario)
@@ -1961,7 +1977,9 @@ TEST(AttitudeEstimatorTest, SuppressesSpinUpCentripetalTilt)
     {
       params.accel_error_low = 0.1;
       params.accel_error_high = 0.2;
+      params.accel_gate_filter_tau = 0.;
       params.yaw_accel_gate_low = params.yaw_accel_gate_high = 0.;
+      params.spin_gain_scale = 1.;
     }
     estimator.configure(params);
 
@@ -2037,6 +2055,7 @@ TEST(AttitudeEstimatorTest, CentripetalCompensationTracksVerticalAtSteadySpin)
 
   AttitudeEstimator tf_estimator;
   auto tf_params = attitudeTestParams();
+  tf_params.spin_gain_scale = 1.;
   tf_estimator.configure(tf_params);
 
   AttitudeEstimator::Input tf_input;
@@ -2059,6 +2078,7 @@ TEST(AttitudeEstimatorTest, CentripetalCompensationTracksVerticalAtSteadySpin)
   AttitudeEstimator override_estimator;
   auto params = attitudeTestParams();
   params.yaw_accel_gate_low = params.yaw_accel_gate_high = 0.;
+  params.spin_gain_scale = 1.;
   override_estimator.configure(params);
 
   AttitudeEstimator::Input override_input;
@@ -2100,6 +2120,93 @@ TEST(AttitudeEstimatorTest, HandlesInvertedAttitudeWithoutNaN)
     EXPECT_TRUE(out.coeffs().allFinite());
     EXPECT_NEAR(out.norm(), 1.0, 1e-9);
   }
+}
+
+TEST(AttitudeEstimatorTest, HighSpinReducesLateralBiasCouplingWhileKeepingLowSpeedConvergence)
+{
+  const Eigen::Vector3d omega(0., 0., 14.0);
+  const Eigen::Vector3d radius(0.105, 0., -0.099125);
+  const Eigen::Vector3d lateral_bias(0., 2.0, 0.);
+  const Eigen::Vector3d gravity(0., 0., 9.8);
+  const double dt = 0.001;
+
+  auto run_biased_spin = [&](double spin_gain_scale) {
+    AttitudeEstimator estimator;
+    auto params = attitudeTestParams();
+    params.spin_gain_scale = spin_gain_scale;
+    estimator.configure(params);
+
+    Eigen::Quaterniond out = Eigen::Quaterniond::Identity();
+    for (int i = 0; i <= 5000; ++i)
+    {
+      AttitudeEstimator::Input input;
+      input.measured_world_base = Eigen::Quaterniond(Eigen::AngleAxisd(omega.z() * i * dt, Eigen::Vector3d::UnitZ()));
+      input.angular_velocity_base = omega;
+      input.specific_force_base = gravity + lateral_bias + omega.cross(omega.cross(radius));
+      input.imu_position_base = radius;
+      input.gravity = gravity.z();
+      input.dt = dt;
+      out = estimator.update(input);
+    }
+    const Eigen::Matrix3d rot = out.toRotationMatrix();
+    return std::asin(std::max(-1., std::min(1., -rot(2, 0)))) * 180.0 / M_PI;
+  };
+
+  const double full_gain_pitch_bias = std::abs(run_biased_spin(1.0));
+  const double scaled_pitch_bias = std::abs(run_biased_spin(0.10));
+  EXPECT_GT(full_gain_pitch_bias, 0.15);
+  EXPECT_LT(scaled_pitch_bias, 0.2 * full_gain_pitch_bias);
+}
+
+TEST(AttitudeEstimatorTest, SlowAccelGateFilterAttenuatesPeriodicGateModulation)
+{
+  const double dt = 0.001;
+  const double freq_hz = 2.65;
+
+  auto run_gate_chopping = [&](double gate_tau) {
+    AttitudeEstimator estimator;
+    auto params = attitudeTestParams();
+    params.accel_gate_filter_tau = gate_tau;
+    params.spin_gain_scale = 1.0;
+    params.yaw_accel_gate_low = params.yaw_accel_gate_high = 0.;
+    estimator.configure(params);
+
+    double prev_pitch = 0.;
+    double rate_sum_sq = 0.;
+    double rate_sum = 0.;
+    int count = 0;
+    for (int i = 0; i <= 4000; ++i)
+    {
+      const double t = i * dt;
+      // Oscillate across [12.74, 14.70] m/s^2 gate cliff at 2.65 Hz with zero gyro rate.
+      const double ax = 10.5 + 2.2 * std::sin(2. * M_PI * freq_hz * t);
+      AttitudeEstimator::Input input;
+      input.measured_world_base = Eigen::Quaterniond::Identity();
+      input.angular_velocity_base = Eigen::Vector3d::Zero();
+      input.specific_force_base = Eigen::Vector3d(ax, 0., 9.8);
+      input.imu_position_base = Eigen::Vector3d::Zero();
+      input.gravity = 9.8;
+      input.dt = dt;
+      const Eigen::Quaterniond out = estimator.update(input);
+      const Eigen::Matrix3d rot = out.toRotationMatrix();
+      const double pitch = std::asin(std::max(-1., std::min(1., -rot(2, 0))));
+      if (i > 2000)
+      {
+        const double pitch_rate = (pitch - prev_pitch) / dt;
+        rate_sum += pitch_rate;
+        rate_sum_sq += pitch_rate * pitch_rate;
+        ++count;
+      }
+      prev_pitch = pitch;
+    }
+    const double mean = rate_sum / count;
+    return std::sqrt(std::max(0., rate_sum_sq / count - mean * mean));
+  };
+
+  const double unfiltered_std = run_gate_chopping(0.0);
+  const double filtered_std = run_gate_chopping(0.4);
+  EXPECT_GT(unfiltered_std, 0.04);
+  EXPECT_LT(filtered_std, 0.25 * unfiltered_std);
 }
 } // namespace rm_chassis_controllers
 

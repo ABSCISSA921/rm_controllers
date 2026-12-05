@@ -14,12 +14,16 @@ public:
   {
     // Required values are loaded from the controller YAML before configure().
     bool enabled;
-    double accel_gain_rate;       // 1/s
-    double accel_error_low;       // |norm(a)-g|/g ramp start
-    double accel_error_high;      // |norm(a)-g|/g cutoff
-    double yaw_accel_gate_low;    // rad/s^2
-    double yaw_accel_gate_high;   // rad/s^2
-    double yaw_accel_filter_tau;  // s
+    double accel_gain_rate;        // 1/s
+    double accel_error_low;        // |norm(a)-g|/g ramp start
+    double accel_error_high;       // |norm(a)-g|/g cutoff
+    double accel_gate_filter_tau;  // s, slow LPF on accel_error gate
+    double yaw_accel_gate_low;     // rad/s^2
+    double yaw_accel_gate_high;    // rad/s^2
+    double yaw_accel_filter_tau;   // s
+    double spin_rate_low;          // rad/s, |yaw_rate| gain reduction start
+    double spin_rate_high;         // rad/s, |yaw_rate| gain reduction end
+    double spin_gain_scale;        // high-spin accel gain multiplier
   };
 
   struct Input
@@ -42,5 +46,6 @@ private:
   Eigen::Quaterniond orientation_{ Eigen::Quaterniond::Identity() };
   double yaw_rate_filtered_{ 0. };
   double yaw_accel_filtered_{ 0. };
+  double accel_gate_filtered_{ 1. };
 };
 }  // namespace rm_chassis_controllers

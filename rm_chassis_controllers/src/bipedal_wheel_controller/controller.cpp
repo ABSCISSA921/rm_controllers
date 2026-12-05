@@ -594,9 +594,13 @@ bool BipedalController::setupAttitudeEstimator(ros::NodeHandle& controller_nh)
     { "attitude_estimator/accel_gain_rate", &params.accel_gain_rate },
     { "attitude_estimator/accel_error_low", &params.accel_error_low },
     { "attitude_estimator/accel_error_high", &params.accel_error_high },
+    { "attitude_estimator/accel_gate_filter_tau", &params.accel_gate_filter_tau },
     { "attitude_estimator/yaw_accel_gate_low", &params.yaw_accel_gate_low },
     { "attitude_estimator/yaw_accel_gate_high", &params.yaw_accel_gate_high },
     { "attitude_estimator/yaw_accel_filter_tau", &params.yaw_accel_filter_tau },
+    { "attitude_estimator/spin_rate_low", &params.spin_rate_low },
+    { "attitude_estimator/spin_rate_high", &params.spin_rate_high },
+    { "attitude_estimator/spin_gain_scale", &params.spin_gain_scale },
     { "centripetal_radius_x", &centripetal_radius_x_ }
   };
   for (const auto& parameter : parameters)
