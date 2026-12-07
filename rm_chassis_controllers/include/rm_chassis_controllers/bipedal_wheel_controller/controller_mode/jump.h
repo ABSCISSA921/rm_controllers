@@ -96,6 +96,7 @@ private:
   double next_request_time_{ -1e9 };
   double integral_{ 0.0 };
   double air_speed_{ 0.0 };
+  double air_pitch_comp_{ 0.0 };
   Eigen::Vector2d prev_tp_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d prev_F_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d prev_length_ref_{ Eigen::Vector2d::Zero() };
