@@ -54,7 +54,7 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
   }
 
   // Update velocity KF once before routing and control.
-  controller->updateNormalVelocity(time.toSec());
+  controller->updateNormalVelocity(time.toSec(), jump_.phase() != JumpPhase::AIRBORNE);
   const bool was_active = jump_.active();
   const auto command = controller->getVelCmd();
 

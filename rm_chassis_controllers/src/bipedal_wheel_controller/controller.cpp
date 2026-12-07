@@ -539,7 +539,7 @@ void BipedalController::observe(double pitch_rate, const Eigen::Vector2d &carrie
   out.roll = rpy[0];
 }
 // One update before every Normal ground/jump/exit decision; integration is separate.
-void BipedalController::updateNormalVelocity(double time)
+void BipedalController::updateNormalVelocity(double time, bool allow_wheel_velocity)
 {
   auto &chassis = chassis_state_;
   VelocityKalmanFilter::Input input;
@@ -566,7 +566,8 @@ void BipedalController::updateNormalVelocity(double time)
   }
   input.kinematic_velocity = chassis.x[V];
   input.dt = chassis.dt;
-  input.use_velocity = std::isfinite(chassis.contact.sample_time) && time >= chassis.contact.sample_time &&
+  input.use_velocity = allow_wheel_velocity && std::isfinite(chassis.contact.sample_time) &&
+                       time >= chassis.contact.sample_time &&
                        time - chassis.contact.sample_time <= JumpParams::kContactMaxAge;
   for (const auto& leg : chassis.contact.legs)
     input.use_velocity = input.use_velocity && leg.valid && leg.state == ContactState::CONTACT && !leg.airborne_candidate;

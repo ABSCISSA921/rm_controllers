@@ -210,7 +210,11 @@ protected:
   void baseMode(int mode) { controller_.state_ = mode; }
   void velocityCommand(double velocity) { controller_.vel_cmd_.x = velocity; }
   void integrate() { controller_.integrateVelocity(); }
-  void ground() { controller_.updateNormalVelocity(observation_time_); controller_.integrateVelocity(); }
+  void ground(bool allow_wheel_velocity = true)
+  {
+    controller_.updateNormalVelocity(observation_time_, allow_wheel_velocity);
+    controller_.integrateVelocity();
+  }
   void stageGain(const Eigen::Matrix<double, 10, 40> &coeffs, const State10 &q, const Input4 &r)
   {
     GainUpdate update;
@@ -866,7 +870,7 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   observe(10.002);
   execute();
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
-  EXPECT_GT(normal_->jumpDecision().length_ref.minCoeff(), .17);
+  EXPECT_GT(normal_->jumpDecision().length_ref.minCoeff(), .165);
   for (int side = 0; side < 2; ++side)
   {
     double p_error, i_error, d_error;
@@ -963,11 +967,11 @@ TEST_F(BipedalObservationTest, DriveRespectsJointBudgetAndPhysicalSpeedDeratingC
   for (int joint = 0; joint < 4; ++joint)
     EXPECT_LE(std::abs(commands_[joint]), JumpParams::kJointTorqueBudget + 1e-9);
 
-  // At high leg speed (10.46 rad/s), physical cap drops to 24 Nm even under extreme K10 swing demand.
+  // At high leg speed (kMotorDerateSpeedEnd), physical cap drops to kMotorTorqueHighSpeed even under extreme K10 swing demand.
   config().coeffs(2, 4 * BODY_PITCH) = -2000.;
   config().coeffs(3, 4 * BODY_PITCH) = -2000.;
   state().pitch = .1;
-  velocities_[0] = velocities_[1] = velocities_[2] = velocities_[3] = 10.46;
+  velocities_[0] = velocities_[1] = velocities_[2] = velocities_[3] = JumpParams::kMotorDerateSpeedEnd;
   observe(10.046); execute();
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
   for (int joint = 0; joint < 4; ++joint)
@@ -1376,6 +1380,30 @@ TEST_F(BipedalObservationTest, EulerRollRateMatchesRotatedBodyGyro)
   const double numerical = (std::atan2(next(2, 1), next(2, 2)) - state().roll) / dt;
   EXPECT_NEAR(state().roll_rate, numerical, 1e-7);
   EXPECT_GT(std::abs(state().roll_rate - omega.x()), .05);
+}
+
+TEST_F(BipedalObservationTest, AirborneGateSuppressesWheelVelocityBeforeContactDrops)
+{
+  // Initialize KF on the ground at v = 0.
+  velocities_[4] = velocities_[5] = 0.;
+  for (int k = 0; k < 5; ++k)
+  {
+    observe(10. + k * .001);
+    ground();
+  }
+  ASSERT_TRUE(state().velocity_valid);
+  ASSERT_NEAR(state().x[V], 0., 1e-6);
+
+  // Inject a -2.0 m/s kinematic velocity spike while contact still reports CONTACT.
+  // Gating allow_wheel_velocity = false (used during AIRBORNE) prevents corrupting state().x[V].
+  velocities_[4] = velocities_[5] = -25.;  // -2.0 m/s at Rw = 0.08
+  for (int k = 5; k < 25; ++k)
+  {
+    observe(10. + k * .001);
+    ground(false);
+  }
+  EXPECT_TRUE(state().velocity_valid);
+  EXPECT_LT(std::abs(state().x[V]), .05);
 }
 } // namespace rm_chassis_controllers
 

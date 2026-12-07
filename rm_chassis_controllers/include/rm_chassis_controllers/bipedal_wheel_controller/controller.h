@@ -90,7 +90,7 @@ private:
   bool setupVelocityEstimator(ros::NodeHandle &controller_nh);
   bool setupContactEstimator(ros::NodeHandle &controller_nh);
   void updateContactEstimation(const ros::Time& time);
-  void updateNormalVelocity(double time);
+  void updateNormalVelocity(double time, bool allow_wheel_velocity = true);
   void integrateVelocity();
   std::atomic_bool jump_active_{false};
   bool setupJumpParams(ros::NodeHandle& controller_nh);

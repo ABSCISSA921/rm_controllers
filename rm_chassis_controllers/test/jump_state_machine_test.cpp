@@ -191,7 +191,7 @@ TEST_F(JumpTest, PreloadReadinessUsesCurrentPostureReferenceBeforeForceControl)
   s.x[BODY_PITCH] = 0.1;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
-  EXPECT_GT(out.length_ref[0] - p.preload_length, 0.015);
+  EXPECT_GT(out.length_ref[0] - p.preload_length, 0.008);
 
   // Reaching the actual target must permit DRIVE, even without computeCommand() calls.
   s.length = out.length_ref;
@@ -518,16 +518,21 @@ TEST_F(JumpTest, AirborneUnloadWheelZeroAndZeroRollAndPitchCompensated)
 
 TEST_F(JumpTest, AllocateLegEnforcesPhysicalDerateAndContinuousTpScaling)
 {
-  // At 10.46 rad/s, physical motor envelope is 24 Nm while preserving Tp before F.
-  const Eigen::Vector2d high_dq(10.46, 10.46);
-  const auto capped = JumpStateMachine::allocateLeg(J[0], 30.0, 400.0, 4.0, high_dq);
-  EXPECT_LE(std::abs(capped.tau[0]), 24.0 + 1e-9);
-  EXPECT_LE(std::abs(capped.tau[1]), 24.0 + 1e-9);
+  // Full 40 Nm budget remains available up to kMotorDerateSpeedStart (7.5 rad/s).
+  const auto mid =
+      JumpStateMachine::allocateLeg(J[0], 30.0, 400.0, 0.0, Eigen::Vector2d::Constant(JumpParams::kMotorDerateSpeedStart));
+  EXPECT_NEAR(mid.tau.cwiseAbs().maxCoeff(), JumpParams::kJointTorqueBudget, 1e-9);
 
-  // Oversized desired Tp (130 Nm -> 32.5 Nm > 24 Nm cap) uses continuous closed-form scaling without quantization.
-  const auto scaled = JumpStateMachine::allocateLeg(J[0], 30.0, 135.0, 130.0, high_dq);
-  EXPECT_NEAR(scaled.tp, 96.0, 1e-9);
-  EXPECT_LE(scaled.tau.cwiseAbs().maxCoeff(), 24.0 + 1e-9);
+  // At kMotorDerateSpeedEnd (11.0 rad/s), physical motor envelope is 30 Nm while preserving Tp before F.
+  const Eigen::Vector2d high_dq(JumpParams::kMotorDerateSpeedEnd, JumpParams::kMotorDerateSpeedEnd);
+  const auto capped = JumpStateMachine::allocateLeg(J[0], 30.0, 400.0, 4.0, high_dq);
+  EXPECT_LE(std::abs(capped.tau[0]), JumpParams::kMotorTorqueHighSpeed + 1e-9);
+  EXPECT_LE(std::abs(capped.tau[1]), JumpParams::kMotorTorqueHighSpeed + 1e-9);
+
+  // Oversized desired Tp (150 Nm -> 37.5 Nm > 30 Nm cap) uses continuous closed-form scaling without quantization.
+  const auto scaled = JumpStateMachine::allocateLeg(J[0], 30.0, 135.0, 150.0, high_dq);
+  EXPECT_NEAR(scaled.tp, 4.0 * JumpParams::kMotorTorqueHighSpeed, 1e-9);
+  EXPECT_LE(scaled.tau.cwiseAbs().maxCoeff(), JumpParams::kMotorTorqueHighSpeed + 1e-9);
 
   // Extreme opposite speeds (+/-100 rad/s) always produce finite bounded torques.
   for (double v : { -100.0, -25.0, 25.0, 100.0 })
@@ -701,6 +706,8 @@ TEST_F(JumpTest, PreloadToDriveClampsOversizedTpAndAirborneMatchesWheelSpeedAndT
   cmd.request = false;
   tick();
   enterDrive();
+  // Mid-DRIVE kinematic velocity dip must not overwrite the pre-DRIVE latched horizontal speed.
+  s.x[V] = 1.6;
   s.length.setConstant(p.thrust_length + 0.005);
   tick();
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
@@ -714,10 +721,10 @@ TEST_F(JumpTest, PreloadToDriveClampsOversizedTpAndAirborneMatchesWheelSpeedAndT
   EXPECT_NEAR(moving_air.tw[0], 1.0, 1e-9);
   EXPECT_NEAR(moving_air.tw[1], 0.12 * (2.2 / 0.06 - 35.0), 1e-9);
 
-  // After air_theta ramp (180 ms), theta_ref approaches 0.03 + 0.03 * 2.2 = 0.096 rad.
+  // After air_theta ramp (180 ms), Raibert placement targets 0.03 - 0.03 * 2.2 = -0.036 rad (wheels ahead of hip).
   tick(180);
-  EXPECT_NEAR(out.theta_ref[0], 0.096, 1e-6);
-  EXPECT_NEAR(out.theta_ref[1], 0.096, 1e-6);
+  EXPECT_NEAR(out.theta_ref[0], -0.036, 1e-6);
+  EXPECT_NEAR(out.theta_ref[1], -0.036, 1e-6);
 }
 
 TEST_F(JumpTest, InvalidSlimParametersRejected)
@@ -821,6 +828,187 @@ TEST_F(JumpTest, ConfigurableTimingAndAirGainsControlStateMachine)
   EXPECT_FALSE(out.ground_control);
   tick(1);
   EXPECT_TRUE(out.ground_control);
+}
+
+TEST_F(JumpTest, AirborneRegulatesMechAngleWithoutPositivePitchFeedback)
+{
+  p.air_theta = 0.0;
+  fsm.configure(p);
+  enterAirborne();
+  tick(35);  // Settle initial DRIVE Tp slew to zero.
+
+  // Large negative pitch with zero mech deflection must produce zero swing torque (no positive pitch feedback).
+  s.x[BODY_PITCH] = -0.25;
+  s.x[BODY_RATE] = 0.0;
+  s.x[THETA_L] = s.x[THETA_R] = -0.25;
+  cmd.mech_angle.setZero();
+  cmd.filtered_world_rate.setZero();
+  const auto pitch_only = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(pitch_only.tp[0], 0.0, 1e-12);
+  EXPECT_NEAR(pitch_only.tp[1], 0.0, 1e-12);
+
+  // Pure body pitch rate (-0.50 rad/s) with mech_rate == 0 receives full un-canceled air_body_kd damping.
+  s.x[BODY_RATE] = -0.50;
+  cmd.filtered_world_rate.setConstant(-0.50);
+  tick(15);
+  const auto damped = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(damped.tp[0], -p.air_body_kd * 0.50, 1e-9);
+  EXPECT_NEAR(damped.tp[1], -p.air_body_kd * 0.50, 1e-9);
+
+  // Liftoff confirmation latches body-relative mech_angle rather than world theta.
+  fsm.reset(false);
+  cmd.time += p.cooldown + 0.1;
+  contact(ContactState::CONTACT);
+  cmd.request = false;
+  tick(1, false);
+  s.length.setConstant(p.preload_length);
+  s.x[BODY_PITCH] = 0.0;
+  s.x[BODY_RATE] = 0.0;
+  s.x[THETA_L] = s.x[THETA_R] = 0.0;
+  cmd.filtered_world_rate.setZero();
+  enterDrive();
+  s.x[BODY_PITCH] = -0.15;
+  cmd.mech_angle << 0.04, 0.04;
+  s.x[THETA_L] = s.x[THETA_R] = -0.11;
+  s.length.setConstant(p.thrust_length + 0.005);
+  tick(1, false);
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+  contact(ContactState::AIRBORNE);
+  tick(25, false);
+  ASSERT_TRUE(out.was_air);
+  EXPECT_NEAR(out.theta_ref[0], 0.04, 1e-12);
+  EXPECT_NEAR(out.theta_ref[1], 0.04, 1e-12);
+}
+
+TEST_F(JumpTest, MovingDriveSustainsThrustWithoutPrematureConeStarvation)
+{
+  p.thrust_force = 450.0;
+  p.theta_eq_launch_max = 0.16;
+  p.cone_exit_angle = 0.36;
+  p.drive_force_ramp = 0.008;
+  fsm.configure(p);
+  s.x[V] = 1.8;
+  cmd.velocity = 1.8;
+  cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = 0.047;
+  s.x[THETA_L] = s.x[THETA_R] = 0.20;
+  s.length.setConstant(p.preload_length);
+  cmd.request = true;
+  tick(41);
+  ASSERT_EQ(out.phase, JumpPhase::DRIVE);
+
+  tick(10);
+  std::array<Eigen::Matrix2d, 2> J_low;
+  J_low[0] << -0.09, -0.09, 0.25, -0.25;
+  J_low[1] = J_low[0];
+  const auto drive_out = fsm.computeCommand(s, cmd, out, lqr_u, J_low, springs);
+  EXPECT_GE(drive_out.motor_force[0] + springs[0], 400.0);
+  EXPECT_GE(drive_out.motor_force[1] + springs[1], 400.0);
+
+  s.x[THETA_L] = s.x[THETA_R] = 0.30;
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::DRIVE);
+  s.length.setConstant(p.thrust_length + 0.005);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::AIRBORNE);
+}
+
+TEST_F(JumpTest, PreloadReadyRequiresTighterStrokeTolerance)
+{
+  s.length.setConstant(p.preload_length + 0.010);
+  cmd.request = true;
+  tick(50);
+  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+
+  s.length.setConstant(p.preload_length + 0.006);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::DRIVE);
+}
+
+TEST_F(JumpTest, PreloadWaitsUntilSquatRateSettles)
+{
+  s.length.setConstant(p.preload_length + 0.005);
+  s.dlength.setConstant(-0.40);
+  cmd.request = true;
+  tick(60);
+  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+
+  s.dlength.setConstant(-0.05);
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::DRIVE);
+}
+
+TEST_F(JumpTest, DriveDecouplesWheelTorqueFromPitchAndBoundsKick)
+{
+  enterDrive();
+
+  // Symmetric pitch-driven LQR slam and body pitch/rate must not inject wheel torque.
+  lqr_u << 3.58, 3.58, 0.0, 0.0;
+  s.x[BODY_PITCH] = 0.12;
+  s.x[BODY_RATE] = 1.0;
+  s.x[THETA_L] = cmd.equilibrium[THETA_L];
+  s.x[THETA_R] = cmd.equilibrium[THETA_R];
+  cmd.filtered_world_rate.setZero();
+  s.x[V] = cmd.velocity;
+  const auto pitch_isolated = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_DOUBLE_EQ(pitch_isolated.tw[0], 0.0);
+  EXPECT_DOUBLE_EQ(pitch_isolated.tw[1], 0.0);
+
+  // Pure yaw differential + backward leg lean pulls wheels backward while preserving bounded yaw diff within +/-3.0 Nm.
+  lqr_u << 2.0, -2.0, 0.0, 0.0;
+  s.x[THETA_L] = s.x[THETA_R] = -0.15;
+  const auto yaw_and_lean = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_LT(0.5 * (yaw_and_lean.tw[0] + yaw_and_lean.tw[1]), 0.0);
+  EXPECT_NEAR(yaw_and_lean.tw[0] - yaw_and_lean.tw[1], 1.6, 1e-9);
+  EXPECT_LE(yaw_and_lean.tw.cwiseAbs().maxCoeff(), 3.0 + 1e-9);
+
+  // Extreme leg excursion clamps cleanly at +/-3.0 Nm.
+  lqr_u.setZero();
+  s.x[THETA_L] = s.x[THETA_R] = -0.35;
+  const auto clamped_tw = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_DOUBLE_EQ(clamped_tw.tw[0], -3.0);
+  EXPECT_DOUBLE_EQ(clamped_tw.tw[1], -3.0);
+}
+
+TEST_F(JumpTest, AirborneContinuouslyRegulatesMechAngleDuringTuck)
+{
+  p.air_theta = 0.0;
+  p.air_theta_kp = 8.0;
+  fsm.configure(p);
+  enterAirborne();
+  tick(35);  // Clear initial DRIVE Tp slew while still in TUCK (!air_extending_).
+
+  // During TUCK, forward leg excursion (-0.30 rad) immediately receives restoring swing torque without freezing.
+  cmd.mech_angle.setConstant(-0.30);
+  s.x[BODY_RATE] = 0.0;
+  cmd.filtered_world_rate.setZero();
+  tick(30);  // Let 100 Nm/s air Tp slew settle to +2.40 Nm while still inside TUCK (air_time = 65 ms < 135 ms).
+  const auto tuck_out = fsm.computeCommand(s, cmd, out, lqr_u, J, springs);
+  EXPECT_NEAR(tuck_out.tp[0], 2.40, 1e-9);
+  EXPECT_NEAR(tuck_out.tp[1], 2.40, 1e-9);
+}
+
+TEST_F(JumpTest, ExtendPhaseContactCandidateTriggersLandingImmediately)
+{
+  enterAirborne();
+  // During TUCK (air_time < air_extend_start = 0.135 s), unconfirmed contact_candidate must not trigger LANDING.
+  for (int i = 0; i < 100; ++i)
+  {
+    contact(ContactState::AIRBORNE, false, true);
+    tick();
+    EXPECT_EQ(out.phase, JumpPhase::AIRBORNE);
+  }
+
+  // Advance past air_extend_start into extension; still airborne with no contact candidate.
+  contact(ContactState::AIRBORNE);
+  tick(40);
+  ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
+
+  // Single-leg contact_candidate during extension immediately enters LANDING without dwell delay.
+  s.contact.legs[0].contact_candidate = true;
+  tick();
+  EXPECT_EQ(out.phase, JumpPhase::LANDING);
+  EXPECT_TRUE(out.entered_landing);
+  EXPECT_TRUE(out.was_air);
 }
 
 VelocityKalmanFilter::Input velocityInput()
