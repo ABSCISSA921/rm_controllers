@@ -21,43 +21,53 @@ struct JumpAllocation
   double tp{ 0.0 };
 };
 
-// 5-phase slim real-robot jump state machine and closed-form torque allocator.
+// 5-phase bipedal jump state machine and closed-form torque allocator.
 class JumpStateMachine
 {
 public:
-  struct Command
+  struct StepInput
   {
     double time{ 0.0 };
     bool request{ false }, ready{ false }, blocked{ false }, ground_allowed{ false };
-    double velocity{ 0.0 }, yaw_rate{ 0.0 }, ordinary_length{ 0.15 }, wheel_radius{ 0.06 };
-    double normal_gravity{ 125.0 }, normal_leg_kp{ 700.0 }, normal_leg_ki{ 80.0 }, normal_leg_kd{ 55.0 };
-    double normal_leg_imax{ 10.0 }, normal_leg_imin{ -10.0 }, normal_leg_integral{ 0.0 }, roll_force{ 0.0 };
+    double velocity{ 0.0 }, ordinary_length{ 0.15 };
+    Eigen::Vector2d eq_theta{ Eigen::Vector2d::Zero() };
+    Eigen::Vector2d mech_angle{ Eigen::Vector2d::Zero() };
+    double normal_gravity{ 125.0 };
+    double normal_leg_imin{ -10.0 }, normal_leg_imax{ 10.0 }, normal_leg_integral{ 0.0 };
+  };
+
+  struct ControlInput
+  {
+    double velocity{ 0.0 }, wheel_radius{ 0.06 };
+    double normal_gravity{ 125.0 };
+    double normal_leg_kp{ 700.0 }, normal_leg_ki{ 80.0 }, normal_leg_kd{ 55.0 };
+    double normal_leg_imin{ -10.0 }, normal_leg_imax{ 10.0 };
+    double roll_force{ 0.0 };
     Eigen::Vector2d preload_pid_force{ Eigen::Vector2d::Zero() };  // From Normal's existing leg PIDs.
     Eigen::Vector2d turning_force{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d mech_angle{ Eigen::Vector2d::Zero() };
+    Eigen::Vector2d eq_theta{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d filtered_world_rate{ Eigen::Vector2d::Zero() };
     Eigen::Vector4d leg_dq{ Eigen::Vector4d::Zero() };
     Eigen::Vector2d wheel_dq{ Eigen::Vector2d::Zero() };
-    State10 equilibrium{ State10::Zero() };
+    Input4 lqr_u{ Input4::Zero() };
+    std::array<Eigen::Matrix2d, 2> jacobians{ Eigen::Matrix2d::Identity(), Eigen::Matrix2d::Identity() };
+    Eigen::Vector2d spring_forces{ Eigen::Vector2d::Zero() };
   };
 
   struct Decision
   {
     JumpPhase phase{ JumpPhase::IDLE };
-    bool active{ false };
     bool was_air{ false };
     bool ground_control{ false };
-    bool integrate_position{ false };
-    bool landing_active{ false };
     bool entered_landing{ false };
     bool returned_idle{ false };
     double v_ref{ 0.0 };
-    // Current-cycle references, generated before posture routing and force control.
     Eigen::Vector2d length_ref{ Eigen::Vector2d::Zero() };
-    Eigen::Vector2d dlength_ref{ Eigen::Vector2d::Zero() };
-    Eigen::Vector2d theta_ref{ Eigen::Vector2d::Zero() };
-    double landing_blend{ 0.0 };
     double integral{ 0.0 };
+
+    bool active() const { return phase != JumpPhase::IDLE; }
+    bool integratePosition() const { return phase == JumpPhase::PRELOAD || phase == JumpPhase::LANDING; }
   };
 
   struct Output
@@ -68,27 +78,29 @@ public:
     Eigen::Vector4d leg_tau{ Eigen::Vector4d::Zero() };
   };
 
-  explicit JumpStateMachine(const JumpParams& params = JumpParams()) : params_(params) {}
-  void configure(const JumpParams& params) { params_ = params; }
+  explicit JumpStateMachine(const JumpParams& params = JumpParams());
+  void configure(const JumpParams& params);
   void reset(bool request_level);
-  Decision stepPhase(const ChassisState& state, const Command& cmd);
-  Output computeCommand(const ChassisState& state, const Command& cmd, const Decision& decision, const Input4& lqr_u,
-                        const std::array<Eigen::Matrix2d, 2>& jacobians, const Eigen::Vector2d& spring_forces);
+  Decision stepPhase(const ChassisState& state, const StepInput& in);
+  Output computeCommand(const ChassisState& state, const ControlInput& in);
 
   bool active() const { return phase_ != JumpPhase::IDLE; }
   JumpPhase phase() const { return phase_; }
+  const Eigen::Vector2d& dlengthRef() const { return dlength_ref_; }
+  const Eigen::Vector2d& thetaRef() const { return theta_ref_; }
   static const char* phaseName(JumpPhase phase);
 
   static JumpAllocation allocateLeg(const Eigen::Matrix2d& jacobian, double spring_force, double desired_total_force,
-                                    double desired_tp, const Eigen::Vector2d& raw_dq,
-                                    const Eigen::Vector2d* joint_cap_override = nullptr);
+                                    double desired_tp, const Eigen::Vector2d& raw_dq);
 
 private:
+  void clearFlightState();
+
   JumpParams params_;
+  bool params_valid_{ false };
   JumpPhase phase_{ JumpPhase::IDLE };
   bool previous_request_{ false };
   bool was_air_{ false };
-  bool airborne_confirmed_{ false };
   bool air_extending_{ false };
   double phase_time_{ 0.0 };
   double air_time_{ 0.0 };
@@ -97,9 +109,12 @@ private:
   double integral_{ 0.0 };
   double air_speed_{ 0.0 };
   double air_pitch_comp_{ 0.0 };
+  double landing_blend_{ 0.0 };
   Eigen::Vector2d prev_tp_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d prev_F_{ Eigen::Vector2d::Zero() };
-  Eigen::Vector2d prev_length_ref_{ Eigen::Vector2d::Zero() };
+  Eigen::Vector2d length_ref_{ Eigen::Vector2d::Zero() };
+  Eigen::Vector2d dlength_ref_{ Eigen::Vector2d::Zero() };
+  Eigen::Vector2d theta_ref_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d length_start_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d release_F_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d air_pose_{ Eigen::Vector2d::Zero() };

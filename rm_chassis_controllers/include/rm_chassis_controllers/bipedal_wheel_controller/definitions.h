@@ -7,6 +7,7 @@
 #include "bipedal_wheel_controller/vmc/VMC.h"
 #include "bipedal_wheel_controller/estimation/contact_estimator.h"
 #include <array>
+#include <limits>
 #include <string>
 #include <Eigen/Core>
 #include <geometry_msgs/Vector3.h>
@@ -75,31 +76,51 @@ struct NormalFeedback
 
 struct JumpParams
 {
-  // Switch & cadence (2)
-  bool enabled{ false };
-  double cooldown{ 2.0 };
+  // Switch & cadence (1)
+  double cooldown{ std::numeric_limits<double>::quiet_NaN() };
 
   // Takeoff (11)
-  double preload_length{ 0.12 }, thrust_force{ 350.0 }, thrust_length{ 0.25 }, drive_force_ramp{ 0.015 };
-  double drive_kp{ 28.0 }, drive_kd{ 3.5 }, drive_pitch_target{ 0.08 }, drive_rate_target{ 0.35 };
-  double theta_eq_launch_max{ 0.11 }, preload_tilt_wait_max{ 0.80 }, cone_exit_angle{ 0.27 };
+  double preload_length{ std::numeric_limits<double>::quiet_NaN() },
+      thrust_force{ std::numeric_limits<double>::quiet_NaN() },
+      thrust_length{ std::numeric_limits<double>::quiet_NaN() },
+      drive_force_ramp{ std::numeric_limits<double>::quiet_NaN() };
+  double drive_kp{ std::numeric_limits<double>::quiet_NaN() },
+      drive_kd{ std::numeric_limits<double>::quiet_NaN() },
+      drive_pitch_target{ std::numeric_limits<double>::quiet_NaN() },
+      drive_rate_target{ std::numeric_limits<double>::quiet_NaN() };
+  double theta_eq_launch_max{ std::numeric_limits<double>::quiet_NaN() },
+      preload_tilt_wait_max{ std::numeric_limits<double>::quiet_NaN() },
+      cone_exit_angle{ std::numeric_limits<double>::quiet_NaN() };
 
   // Airborne (16)
-  double release_time{ 0.025 }, min_air_time{ 0.06 };
-  double tuck_length{ 0.12 }, air_tuck_time{ 0.13 }, air_extend{ 0.25 }, air_extend_start{ 0.135 },
-      air_extend_time{ 0.17 };
-  double air_kp{ 850.0 }, air_kd{ 42.0 };
-  double air_theta{ 0.10 }, air_theta_vel_gain{ 0.03 }, air_theta_time{ 0.18 };
-  double air_theta_kp{ 6.0 }, air_theta_kd{ 0.8 }, air_body_kd{ 1.8 };
-  double air_wheel_kp{ 0.12 };
+  double release_time{ std::numeric_limits<double>::quiet_NaN() },
+      min_air_time{ std::numeric_limits<double>::quiet_NaN() };
+  double tuck_length{ std::numeric_limits<double>::quiet_NaN() },
+      air_tuck_time{ std::numeric_limits<double>::quiet_NaN() },
+      air_extend{ std::numeric_limits<double>::quiet_NaN() },
+      air_extend_start{ std::numeric_limits<double>::quiet_NaN() },
+      air_extend_time{ std::numeric_limits<double>::quiet_NaN() };
+  double air_kp{ std::numeric_limits<double>::quiet_NaN() },
+      air_kd{ std::numeric_limits<double>::quiet_NaN() };
+  double air_theta{ std::numeric_limits<double>::quiet_NaN() },
+      air_theta_vel_gain{ std::numeric_limits<double>::quiet_NaN() },
+      air_theta_time{ std::numeric_limits<double>::quiet_NaN() };
+  double air_theta_kp{ std::numeric_limits<double>::quiet_NaN() },
+      air_theta_kd{ std::numeric_limits<double>::quiet_NaN() },
+      air_body_kd{ std::numeric_limits<double>::quiet_NaN() };
+  double air_wheel_kp{ std::numeric_limits<double>::quiet_NaN() };
 
   // Landing (7)
-  double landing_hold{ 0.05 }, landing_v_hold{ 0.08 }, landing_v_blend{ 0.25 };
-  double landing_kp_init{ 1050.0 }, landing_kd{ 190.0 }, landing_shrink_time{ 0.55 }, landing_pitch_kd{ 4.0 };
+  double landing_hold{ std::numeric_limits<double>::quiet_NaN() },
+      landing_v_hold{ std::numeric_limits<double>::quiet_NaN() },
+      landing_v_blend{ std::numeric_limits<double>::quiet_NaN() };
+  double landing_kp_init{ std::numeric_limits<double>::quiet_NaN() },
+      landing_kd{ std::numeric_limits<double>::quiet_NaN() },
+      landing_shrink_time{ std::numeric_limits<double>::quiet_NaN() },
+      landing_pitch_kd{ std::numeric_limits<double>::quiet_NaN() };
 
   // Hardware & framework invariants
   static constexpr double kContactMaxAge = 0.01;
-  static constexpr double kJointTorqueBudget = 46.0;
   static constexpr double kMotorTorqueMax = 46.0;
   static constexpr double kMotorTorqueHighSpeed = 27.0;
   static constexpr double kMotorDerateSpeedStart = 2.0;

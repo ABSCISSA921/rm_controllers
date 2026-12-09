@@ -16,6 +16,92 @@ LegSpd unfilteredLegSpeed(VMC& vmc, double hip_rate, double knee_rate)
   return {force_column[0] * hip_rate + force_column[1] * knee_rate,
           torque_column[0] * hip_rate + torque_column[1] * knee_rate};
 }
+
+JumpParams makeTestJumpParams()
+{
+  JumpParams params;
+  params.cooldown = 2.0;
+  params.preload_length = 0.12;
+  params.thrust_force = 350.0;
+  params.thrust_length = 0.25;
+  params.drive_force_ramp = 0.015;
+  params.drive_kp = 28.0;
+  params.drive_kd = 3.5;
+  params.drive_pitch_target = 0.08;
+  params.drive_rate_target = 0.35;
+  params.theta_eq_launch_max = 0.11;
+  params.preload_tilt_wait_max = 0.80;
+  params.cone_exit_angle = 0.27;
+  params.release_time = 0.025;
+  params.min_air_time = 0.06;
+  params.tuck_length = 0.12;
+  params.air_tuck_time = 0.13;
+  params.air_extend = 0.25;
+  params.air_extend_start = 0.135;
+  params.air_extend_time = 0.17;
+  params.air_kp = 850.0;
+  params.air_kd = 42.0;
+  params.air_theta = 0.10;
+  params.air_theta_vel_gain = 0.03;
+  params.air_theta_time = 0.18;
+  params.air_theta_kp = 6.0;
+  params.air_theta_kd = 0.8;
+  params.air_body_kd = 1.8;
+  params.air_wheel_kp = 0.12;
+  params.landing_hold = 0.05;
+  params.landing_v_hold = 0.08;
+  params.landing_v_blend = 0.25;
+  params.landing_kp_init = 1050.0;
+  params.landing_kd = 190.0;
+  params.landing_shrink_time = 0.55;
+  params.landing_pitch_kd = 4.0;
+  return params;
+}
+
+void setFullJumpParams(ros::NodeHandle& nh)
+{
+  const JumpParams defaults = makeTestJumpParams();
+  ros::NodeHandle jump(nh, "jump");
+  const std::pair<const char*, double> fields[] = {
+    { "cooldown", defaults.cooldown },
+    { "preload_length", defaults.preload_length },
+    { "thrust_force", defaults.thrust_force },
+    { "thrust_length", defaults.thrust_length },
+    { "drive_force_ramp", defaults.drive_force_ramp },
+    { "drive_kp", defaults.drive_kp },
+    { "drive_kd", defaults.drive_kd },
+    { "drive_pitch_target", defaults.drive_pitch_target },
+    { "drive_rate_target", defaults.drive_rate_target },
+    { "theta_eq_launch_max", defaults.theta_eq_launch_max },
+    { "preload_tilt_wait_max", defaults.preload_tilt_wait_max },
+    { "cone_exit_angle", defaults.cone_exit_angle },
+    { "release_time", defaults.release_time },
+    { "min_air_time", defaults.min_air_time },
+    { "tuck_length", defaults.tuck_length },
+    { "air_tuck_time", defaults.air_tuck_time },
+    { "air_extend", defaults.air_extend },
+    { "air_extend_start", defaults.air_extend_start },
+    { "air_extend_time", defaults.air_extend_time },
+    { "air_kp", defaults.air_kp },
+    { "air_kd", defaults.air_kd },
+    { "air_theta", defaults.air_theta },
+    { "air_theta_vel_gain", defaults.air_theta_vel_gain },
+    { "air_theta_time", defaults.air_theta_time },
+    { "air_theta_kp", defaults.air_theta_kp },
+    { "air_theta_kd", defaults.air_theta_kd },
+    { "air_body_kd", defaults.air_body_kd },
+    { "air_wheel_kp", defaults.air_wheel_kp },
+    { "landing_hold", defaults.landing_hold },
+    { "landing_v_hold", defaults.landing_v_hold },
+    { "landing_v_blend", defaults.landing_v_blend },
+    { "landing_kp_init", defaults.landing_kp_init },
+    { "landing_kd", defaults.landing_kd },
+    { "landing_shrink_time", defaults.landing_shrink_time },
+    { "landing_pitch_kd", defaults.landing_pitch_kd }
+  };
+  for (const auto& field : fields)
+    jump.setParam(field.first, field.second);
+}
 }  // namespace
 
 TEST(VmcSpeedFilterTest, EachInstanceSeedsFromItsOwnFirstSample)
@@ -125,7 +211,7 @@ protected:
     controller_.legCmd_ = .15;
     controller_.balance_mode_ = NORMAL;
     controller_.complete_stand_ = true;
-    controller_.action_params_.jump.enabled = true;
+    controller_.action_params_.jump = makeTestJumpParams();
     ASSERT_TRUE(configureInstallation());
     stageGain(config.coeffs, config.q, config.r);
     normal_.reset(new Normal(&controller_, {&leg_l_, &leg_r_}, &roll_));
@@ -792,7 +878,7 @@ TEST_F(BipedalObservationTest, JumpUsesOneVelocityUpdateAndPositionIntegralMatch
   velocities_[4] = velocities_[5] = 1.;
   observe(10.); execute();
   jump(); observe(10.001); execute();
-  ASSERT_TRUE(normal_->jumpDecision().active);
+  ASSERT_TRUE(normal_->jumpDecision().active());
   EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
   EXPECT_NEAR(state().x[S], .00008, 1e-12);
   EXPECT_TRUE(feedback().active);
@@ -809,7 +895,7 @@ TEST_F(BipedalObservationTest, JumpUsesOneVelocityUpdateAndPositionIntegralMatch
 TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPids)
 {
   ros::NodeHandle nh("~preload_configuration");
-  nh.setParam("jump/enabled", true);
+  setFullJumpParams(nh);
   nh.setParam("jump/preload_length", .16);
   nh.setParam("jump/tuck_length", .12);
   nh.setParam("jump/drive_force_ramp", .02);
@@ -887,6 +973,35 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity, 1e-8);
 }
 
+TEST_F(BipedalObservationTest, SetupJumpParamsFailsFastOnMissingOrUnknownKey)
+{
+  ros::NodeHandle missing_block("~jump_missing_block");
+  EXPECT_FALSE(configureJump(missing_block));
+
+  ros::NodeHandle missing_key("~jump_missing_key");
+  setFullJumpParams(missing_key);
+  missing_key.deleteParam("jump/air_extend_start");
+  const double previous_extend_start = jumpParams().air_extend_start;
+  EXPECT_FALSE(configureJump(missing_key));
+  EXPECT_DOUBLE_EQ(jumpParams().air_extend_start, previous_extend_start);
+
+  ros::NodeHandle obsolete_enabled("~jump_obsolete_enabled");
+  setFullJumpParams(obsolete_enabled);
+  obsolete_enabled.setParam("jump/enabled", true);
+  EXPECT_FALSE(configureJump(obsolete_enabled));
+
+  ros::NodeHandle misspelled_key("~jump_misspelled_key");
+  setFullJumpParams(misspelled_key);
+  misspelled_key.setParam("jump/air_extend_strt", 0.27);
+  EXPECT_FALSE(configureJump(misspelled_key));
+
+  ros::NodeHandle complete_ok("~jump_complete_ok");
+  setFullJumpParams(complete_ok);
+  complete_ok.setParam("jump/air_extend_start", 0.27);
+  EXPECT_TRUE(configureJump(complete_ok));
+  EXPECT_DOUBLE_EQ(jumpParams().air_extend_start, 0.27);
+}
+
 TEST_F(BipedalObservationTest, PreloadPostureRoutingUsesCurrentReferenceOnEntry)
 {
   legCommand(.30);
@@ -901,7 +1016,7 @@ TEST_F(BipedalObservationTest, PreloadPostureRoutingUsesCurrentReferenceOnEntry)
   observe(10.001);
   execute();
   EXPECT_EQ(controller_.getBalanceMode(), PROTECT);
-  EXPECT_FALSE(normal_->jumpDecision().active);
+  EXPECT_FALSE(normal_->jumpDecision().active());
   for (double command : commands_)
     EXPECT_DOUBLE_EQ(command, 0.);
 }
@@ -909,7 +1024,7 @@ TEST_F(BipedalObservationTest, PreloadPostureRoutingUsesCurrentReferenceOnEntry)
 TEST_F(BipedalObservationTest, RecoveryInterruptsJumpAndHeldLevelDoesNotReplayOnReentry)
 {
   jumpLengths(.12, .12); observe(10.); execute();
-  jump(); observe(10.001); execute(); ASSERT_TRUE(normal_->jumpDecision().active);
+  jump(); observe(10.001); execute(); ASSERT_TRUE(normal_->jumpDecision().active());
   overturn(); observe(10.002); execute();
   EXPECT_EQ(controller_.getBalanceMode(), RECOVER);
   EXPECT_TRUE(jumpCmd()); // Raw input level is not rewritten by the FSM.
@@ -917,7 +1032,7 @@ TEST_F(BipedalObservationTest, RecoveryInterruptsJumpAndHeldLevelDoesNotReplayOn
   for (double command : commands_) EXPECT_DOUBLE_EQ(command, 0.);
   controller_.clearRecoveryFlag(); controller_.setMode(NORMAL);
   observe(10.003); execute();
-  EXPECT_FALSE(normal_->jumpDecision().active);
+  EXPECT_FALSE(normal_->jumpDecision().active());
   EXPECT_TRUE(feedback().active);
 }
 
@@ -965,7 +1080,7 @@ TEST_F(BipedalObservationTest, DriveRespectsJointBudgetAndPhysicalSpeedDeratingC
   for (int k = 1; k <= 45; ++k) { observe(10. + k * .001); execute(); }
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
   for (int joint = 0; joint < 4; ++joint)
-    EXPECT_LE(std::abs(commands_[joint]), JumpParams::kJointTorqueBudget + 1e-9);
+    EXPECT_LE(std::abs(commands_[joint]), JumpParams::kMotorTorqueMax + 1e-9);
 
   // At high leg speed (kMotorDerateSpeedEnd), physical cap drops to kMotorTorqueHighSpeed even under extreme K10 swing demand.
   config().coeffs(2, 4 * BODY_PITCH) = -2000.;
@@ -1050,10 +1165,10 @@ TEST_F(BipedalObservationTest, StabilizeToIdleResetsRollAndSeedsIntegralBumpless
   {
     observe(10. + k * .001);
     execute();
-    if (!normal_->jumpDecision().active)
+    if (!normal_->jumpDecision().active())
       break;
   }
-  ASSERT_FALSE(normal_->jumpDecision().active);
+  ASSERT_FALSE(normal_->jumpDecision().active());
   EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::IDLE);
   EXPECT_DOUBLE_EQ(rollDerivative(), 0.);
   double p_err = 0., i_err = 0., d_err = 0.;

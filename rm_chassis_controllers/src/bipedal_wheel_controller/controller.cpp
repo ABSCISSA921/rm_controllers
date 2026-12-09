@@ -5,6 +5,7 @@
 #include "bipedal_wheel_controller/controller.h"
 #include <urdf/model.h>
 
+#include <algorithm>
 #include <angles/angles.h>
 #include <geometry_msgs/Quaternion.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -346,11 +347,16 @@ bool BipedalController::setupParams(ros::NodeHandle &controller_nh)
 
 bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
 {
-  auto& params = action_params_.jump;
-  if (!controller_nh.hasParam("jump"))
-    return true;
+  XmlRpc::XmlRpcValue jump_map;
+  if (!controller_nh.getParam("jump", jump_map) || jump_map.getType() != XmlRpc::XmlRpcValue::TypeStruct)
+  {
+    ROS_ERROR("Jump parameter struct 'jump' is missing or invalid (namespace: %s)",
+              controller_nh.getNamespace().c_str());
+    return false;
+  }
+
+  JumpParams params;
   ros::NodeHandle nh(controller_nh, "jump");
-  nh.param("enabled", params.enabled, params.enabled);
   const std::pair<const char*, double*> fields[] = {
     { "cooldown", &params.cooldown },
     { "preload_length", &params.preload_length },
@@ -389,12 +395,32 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "landing_pitch_kd", &params.landing_pitch_kd }
   };
   for (const auto& field : fields)
-    nh.param(field.first, *field.second, *field.second);
-  if (params.enabled && !params.valid())
   {
-    ROS_ERROR("Invalid slim Stage 2 jump parameters");
+    if (!nh.getParam(field.first, *field.second))
+    {
+      ROS_ERROR("Jump parameter '%s' is missing or not numeric (namespace: %s)", field.first,
+                nh.getNamespace().c_str());
+      return false;
+    }
+  }
+  for (const auto& entry : jump_map)
+  {
+    const bool known = std::any_of(std::begin(fields), std::end(fields),
+                                   [&entry](const std::pair<const char*, double*>& field) {
+                                     return entry.first == field.first;
+                                   });
+    if (!known)
+    {
+      ROS_ERROR("Unknown jump parameter '%s' (namespace: %s)", entry.first.c_str(), nh.getNamespace().c_str());
+      return false;
+    }
+  }
+  if (!params.valid())
+  {
+    ROS_ERROR("Invalid jump parameters (namespace: %s)", nh.getNamespace().c_str());
     return false;
   }
+  action_params_.jump = params;
   return true;
 }
 
