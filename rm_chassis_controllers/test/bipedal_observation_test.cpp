@@ -27,10 +27,17 @@ JumpParams makeTestJumpParams()
   params.drive_force_ramp = 0.015;
   params.drive_kp = 28.0;
   params.drive_kd = 3.5;
+  params.drive_momentum_gain = 12.;
   params.drive_pitch_target = 0.08;
   params.drive_rate_target = 0.35;
   params.theta_eq_launch_max = 0.11;
-  params.preload_tilt_wait_max = 0.80;
+  params.preload_max_time = 0.040;
+  params.preload_speed = 0.22;
+  params.preload_angle_deadband = 0.015;
+  params.launch_theta_bias = 0.05;
+  params.launch_coast_offset = 0.035;
+  params.launch_velocity_gain = 0.23;
+  params.launch_pitch_gain = 4.0;
   params.cone_exit_angle = 0.27;
   params.release_time = 0.025;
   params.min_air_time = 0.06;
@@ -70,10 +77,17 @@ void setFullJumpParams(ros::NodeHandle& nh)
     { "drive_force_ramp", defaults.drive_force_ramp },
     { "drive_kp", defaults.drive_kp },
     { "drive_kd", defaults.drive_kd },
+    { "drive_momentum_gain", defaults.drive_momentum_gain },
     { "drive_pitch_target", defaults.drive_pitch_target },
     { "drive_rate_target", defaults.drive_rate_target },
     { "theta_eq_launch_max", defaults.theta_eq_launch_max },
-    { "preload_tilt_wait_max", defaults.preload_tilt_wait_max },
+    { "preload_max_time", defaults.preload_max_time },
+    { "preload_speed", defaults.preload_speed },
+    { "preload_angle_deadband", defaults.preload_angle_deadband },
+    { "launch_theta_bias", defaults.launch_theta_bias },
+    { "launch_coast_offset", defaults.launch_coast_offset },
+    { "launch_velocity_gain", defaults.launch_velocity_gain },
+    { "launch_pitch_gain", defaults.launch_pitch_gain },
     { "cone_exit_angle", defaults.cone_exit_angle },
     { "release_time", defaults.release_time },
     { "min_air_time", defaults.min_air_time },
@@ -190,10 +204,13 @@ protected:
     }
     auto &config = controller_.lqr_config_;
     config.wheel_radius = .08;
+    config.model.Rw = config.wheel_radius;
     config.domain << .06, .40, .06, .40;
     // Simple valid trim and constant gains, only for exercising the real Normal path.
     config.model.geometry_domain << .06, .40;
     config.model.mb = 10.;
+    config.model.Ib = .38;
+    config.model.mw = .8;
     config.model.g = 9.8;
     for (auto &leg : config.model.legs)
     {
@@ -248,6 +265,15 @@ protected:
     controller_.updateEstimation();
     controller_.updateChassisState();
     controller_.updateContactEstimation(ros::Time(time));
+  }
+  void observeJumpPitch(double time, double pitch)
+  {
+    observation_time_ = time;
+    state().dt = .001;
+    orientation_[1] = std::sin(.5 * pitch);
+    orientation_[3] = std::cos(.5 * pitch);
+    controller_.updateEstimation();
+    controller_.updateChassisState();  // readVirtualLeg adds body pitch to both measured mechanical angles.
   }
   bool configureInstallation(const std::string& imu_chain = R"(
       <link name="test_imu_frame"/>
@@ -884,12 +910,64 @@ TEST_F(BipedalObservationTest, JumpUsesOneVelocityUpdateAndPositionIntegralMatch
   EXPECT_TRUE(feedback().active);
   EXPECT_TRUE(controller_.getCompleteStand());
 
-  // Moving PRELOAD keeps S at 0 and tracks forward velocity without braking to 0.
+  // Moving PRELOAD keeps S at 0. A new command must not overwrite the running wheel trajectory.
   velocityCommand(1.5);
   velocities_[4] = velocities_[5] = 18.75; // 1.5 m/s at Rw = 0.08
   observe(10.002); execute();
   EXPECT_DOUBLE_EQ(state().x[S], 0.);
-  EXPECT_NEAR(normal_->jumpDecision().v_ref, 1.5, 1e-12);
+  EXPECT_DOUBLE_EQ(feedback().reference[V], normal_->jumpDecision().v_ref);
+  EXPECT_NE(feedback().reference[V], 1.5);
+}
+
+TEST_F(BipedalObservationTest, PreloadTracksTheMovingReferenceWithOneScheduledLqr)
+{
+  jumpParams().theta_eq_launch_max = .16;
+  jumpParams().launch_theta_bias = -.05;
+  // The fixture's wheel rows have unit gain on V. Include both angle and rate to expose a stale reference.
+  config().coeffs(0, 4 * THETA_L) = config().coeffs(0, 1 + 4 * THETA_R) = 2.;
+  config().coeffs(0, 4 * DTHETA_L) = config().coeffs(0, 1 + 4 * DTHETA_R) = .1;
+  config().coeffs(0, 2 + 4 * THETA_L) = config().coeffs(0, 3 + 4 * THETA_R) = 3.;
+  jumpLengths(.12, .12);
+  observe(10.);
+  execute();
+  velocityCommand(.25);
+  jump();
+  observe(10.001);
+  execute();
+  const auto& decision = normal_->jumpDecision();
+  ASSERT_EQ(decision.phase, JumpPhase::PRELOAD);
+  const auto& ref = feedback().reference;
+  EXPECT_LT(ref[THETA_L], 0.);
+  EXPECT_LT(ref[DTHETA_L], 0.);
+  EXPECT_DOUBLE_EQ(ref[THETA_L], ref[THETA_R]);
+  EXPECT_DOUBLE_EQ(ref[DTHETA_L], ref[DTHETA_R]);
+  EXPECT_DOUBLE_EQ(ref[DTHETA_L], decision.theta_rate_ref);
+  EXPECT_DOUBLE_EQ(ref[V], decision.v_ref);
+  EXPECT_DOUBLE_EQ(ref[BODY_PITCH], 0.);
+  EXPECT_DOUBLE_EQ(ref[BODY_RATE], 0.);
+  EXPECT_GT(decision.wheel_feedforward, 0.);
+  const double wheel = ref[V] + 2. * ref[THETA_L] + .1 * ref[DTHETA_L] + decision.wheel_feedforward;
+  for (int side = 0; side < 2; ++side)
+  {
+    EXPECT_NEAR(feedback().output[side], wheel, 1.e-10);
+    EXPECT_NEAR(feedback().output[side + 2], 3. * ref[THETA_L], 1.e-10);
+  }
+}
+
+TEST_F(BipedalObservationTest, AlignedRequestReachesDriveInOneNormalCycle)
+{
+  jumpParams().launch_theta_bias = 0.;
+  jumpLengths(.125, .125);
+  observe(10.);
+  execute();
+  jump();
+  observe(10.001);
+  execute();
+  ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::DRIVE);
+  EXPECT_DOUBLE_EQ(normal_->jumpDecision().length_ref.mean(), jumpParams().thrust_length);
+  EXPECT_DOUBLE_EQ(feedback().reference[DTHETA_L], 0.);
+  EXPECT_DOUBLE_EQ(feedback().reference[DTHETA_R], 0.);
+  EXPECT_TRUE(feedback().active);
 }
 
 TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPids)
@@ -897,6 +975,8 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   ros::NodeHandle nh("~preload_configuration");
   setFullJumpParams(nh);
   nh.setParam("jump/preload_length", .16);
+  nh.setParam("jump/preload_max_time", .10);
+  nh.setParam("jump/preload_speed", .15);
   nh.setParam("jump/tuck_length", .12);
   nh.setParam("jump/drive_force_ramp", .02);
   nh.setParam("jump/release_time", .03);
@@ -908,6 +988,7 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   nh.setParam("jump/landing_hold", .04);
   ASSERT_TRUE(configureJump(nh));
   EXPECT_DOUBLE_EQ(jumpParams().preload_length, .16);
+  EXPECT_DOUBLE_EQ(jumpParams().preload_speed, .15);
   EXPECT_DOUBLE_EQ(jumpParams().tuck_length, .12);
   EXPECT_DOUBLE_EQ(jumpParams().drive_force_ramp, .02);
   EXPECT_DOUBLE_EQ(jumpParams().release_time, .03);
@@ -946,10 +1027,14 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   execute();
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
   const double gravity = controller_.getModelParams()->f_gravity;
-  const double left_pid = 300. * (-.01) + 40. * (.02 - .01 * .001) + 5. * (-.02);
-  const double right_pid = 600. * (-.02) + 90. * (.03 - .02 * .001) + 12. * .03;
-  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity + left_pid, 1e-8);
-  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity + right_pid, 1e-8);
+  // Left travel is limited by the 0.16 m target. Right travel is limited by the configured mean speed.
+  const double shape = .5 * .01 * .01 * 2.99;
+  const double rate = 1.5 * .01 * 1.99 / .10;
+  const double mass = (gravity + .5 * (40. * .02 + 90. * .03)) / config().model.g;
+  const double left_pid = -.01 * shape * 300. + 40. * (.02 - .01 * shape * .001) + 5. * (-.01 * rate - .02);
+  const double right_pid = -.015 * shape * 600. + 90. * (.03 - .015 * shape * .001) + 12. * (-.015 * rate + .03);
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity + left_pid - mass * 2.97, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity + right_pid - mass * 4.455, 1e-8);
 
   // A changed posture must update Decision before the same-cycle PID evaluation.
   state().pitch = .25;
@@ -964,7 +1049,8 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
     EXPECT_NEAR(p_error, normal_->jumpDecision().length_ref[side] - state().length[side], 1e-12);
   }
 
-  // Changing the same PID instances immediately changes the next PRELOAD output.
+  // A rising clearance floor removes the downward feedforward. Zeroing the same PID gains leaves gravity.
+  state().pitch = .35;
   leg_l_.setGains(0., 0., 0., 10., -10.);
   leg_r_.setGains(0., 0., 0., 10., -10.);
   observe(10.003);
@@ -994,6 +1080,26 @@ TEST_F(BipedalObservationTest, SetupJumpParamsFailsFastOnMissingOrUnknownKey)
   setFullJumpParams(misspelled_key);
   misspelled_key.setParam("jump/air_extend_strt", 0.27);
   EXPECT_FALSE(configureJump(misspelled_key));
+
+  ros::NodeHandle obsolete_wait("~jump_obsolete_wait");
+  setFullJumpParams(obsolete_wait);
+  obsolete_wait.setParam("jump/preload_tilt_wait_max", 1.2);
+  EXPECT_FALSE(configureJump(obsolete_wait));
+  obsolete_wait.deleteParam("jump/preload_tilt_wait_max");
+  obsolete_wait.setParam("jump/preload_max_time", .101);
+  EXPECT_FALSE(configureJump(obsolete_wait));
+  EXPECT_DOUBLE_EQ(jumpParams().preload_max_time, .04);
+
+  ros::NodeHandle invalid_drive("~jump_invalid_drive");
+  setFullJumpParams(invalid_drive);
+  invalid_drive.deleteParam("jump/drive_momentum_gain");
+  EXPECT_FALSE(configureJump(invalid_drive));
+  invalid_drive.setParam("jump/drive_momentum_gain", -1.);
+  EXPECT_FALSE(configureJump(invalid_drive));
+  invalid_drive.setParam("jump/drive_momentum_gain", 10.);
+  invalid_drive.setParam("jump/preload_speed", 0.);
+  EXPECT_FALSE(configureJump(invalid_drive));
+  EXPECT_DOUBLE_EQ(jumpParams().drive_momentum_gain, 12.);
 
   ros::NodeHandle complete_ok("~jump_complete_ok");
   setFullJumpParams(complete_ok);
@@ -1120,17 +1226,63 @@ TEST_F(BipedalObservationTest, AirborneWorldSwingCompensatesBodyPitchWithoutRoll
   EXPECT_NEAR(feedback().axial_force[0], feedback().axial_force[1], 1e-9);
 }
 
-TEST_F(BipedalObservationTest, PreloadTimeoutCancelsSafelyToStabilizeAndIdles)
+TEST_F(BipedalObservationTest, PreloadCancelsOnLostSupportAtDeadline)
 {
-  jumpParams().preload_tilt_wait_max = 0.05;
-  jumpLengths(.15, .15);  // Far from 0.12 preload_length so READY never fires.
+  jumpParams().preload_max_time = 0.05;
+  jumpLengths(.18, .18);  // The axial stroke alone uses the full 50 ms budget.
   observe(10.); execute(); jump();
   for (int k = 1; k <= 50; ++k) { observe(10. + k * .001); execute(); }
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
-  observe(10.051); execute();
+  observe(10.051);
+  state().contact.legs[LEFT].state = ContactState::AIRBORNE;
+  execute();
   observe(10.052); execute();
   EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::LANDING);
   EXPECT_FALSE(normal_->jumpDecision().was_air);
+}
+
+TEST_F(BipedalObservationTest, ConfirmedFlightReportsTheControlledWorldTargetDuringExtension)
+{
+  jumpParams().air_theta = -.035;
+  jumpParams().air_theta_vel_gain = 0.;
+  jumpParams().air_theta_time = .05;
+  jumpLengths(.12, .12);
+  observe(10.);
+  execute();
+  jump();
+  for (int k = 1; k <= 45; ++k)
+  {
+    observe(10. + .001 * k);
+    execute();
+  }
+  jumpLengths(.26, .26);
+  observe(10.046);
+  execute();
+  for (int k = 47; k <= 290; ++k)
+  {
+    const double pitch = k < 230 ? .08 : .22;
+    observeJumpPitch(10. + .001 * k, pitch);
+    seedContact(observation_time_);
+    for (auto& leg : state().contact.legs)
+    {
+      leg.state = ContactState::AIRBORNE;
+      leg.airborne_candidate = true;
+      leg.contact_candidate = false;
+    }
+    execute();
+    if (k == 220 || k == 290)
+    {
+      ASSERT_TRUE(normal_->jumpDecision().was_air);
+      ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::AIRBORNE);
+      EXPECT_NEAR(state().x[THETA_L], pitch, 1.e-12);
+      EXPECT_NEAR(state().x[THETA_R], pitch, 1.e-12);
+      EXPECT_NEAR(feedback().reference[THETA_L], -.035, 1.e-12);
+      EXPECT_NEAR(feedback().reference[THETA_R], -.035, 1.e-12);
+      const double torque = jumpParams().air_theta_kp * (-.035 - pitch);
+      EXPECT_NEAR(feedback().output[2], torque, 1.e-9);
+      EXPECT_NEAR(feedback().output[3], torque, 1.e-9);
+    }
+  }
 }
 
 TEST_F(BipedalObservationTest, TapJumpRequestCompletesTakeoffWithoutCanceling)

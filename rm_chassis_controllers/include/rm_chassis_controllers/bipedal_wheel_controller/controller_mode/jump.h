@@ -31,14 +31,13 @@ public:
     bool request{ false }, ready{ false }, blocked{ false }, ground_allowed{ false };
     double velocity{ 0.0 }, ordinary_length{ 0.15 };
     Eigen::Vector2d eq_theta{ Eigen::Vector2d::Zero() };
-    Eigen::Vector2d mech_angle{ Eigen::Vector2d::Zero() };
+    Eigen::Vector2d filtered_world_rate{ Eigen::Vector2d::Zero() };
     double normal_gravity{ 125.0 };
     double normal_leg_imin{ -10.0 }, normal_leg_imax{ 10.0 }, normal_leg_integral{ 0.0 };
   };
 
   struct ControlInput
   {
-    double velocity{ 0.0 }, wheel_radius{ 0.06 };
     double normal_gravity{ 125.0 };
     double normal_leg_kp{ 700.0 }, normal_leg_ki{ 80.0 }, normal_leg_kd{ 55.0 };
     double normal_leg_imin{ -10.0 }, normal_leg_imax{ 10.0 };
@@ -46,7 +45,6 @@ public:
     Eigen::Vector2d preload_pid_force{ Eigen::Vector2d::Zero() };  // From Normal's existing leg PIDs.
     Eigen::Vector2d turning_force{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d mech_angle{ Eigen::Vector2d::Zero() };
-    Eigen::Vector2d eq_theta{ Eigen::Vector2d::Zero() };
     Eigen::Vector2d filtered_world_rate{ Eigen::Vector2d::Zero() };
     Eigen::Vector4d leg_dq{ Eigen::Vector4d::Zero() };
     Eigen::Vector2d wheel_dq{ Eigen::Vector2d::Zero() };
@@ -63,6 +61,7 @@ public:
     bool entered_landing{ false };
     bool returned_idle{ false };
     double v_ref{ 0.0 };
+    double theta_rate_ref{ 0.0 }, wheel_feedforward{ 0.0 };  // Common PRELOAD references.
     Eigen::Vector2d length_ref{ Eigen::Vector2d::Zero() };
     double integral{ 0.0 };
 
@@ -81,13 +80,13 @@ public:
   explicit JumpStateMachine(const JumpParams& params = JumpParams());
   void configure(const JumpParams& params);
   void reset(bool request_level);
-  Decision stepPhase(const ChassisState& state, const StepInput& in);
-  Output computeCommand(const ChassisState& state, const ControlInput& in);
+  Decision stepPhase(const ChassisState& state, const StepInput& in, const PhysicalModel& model);
+  Output computeCommand(const ChassisState& state, const ControlInput& in, const PhysicalModel& model);
 
   bool active() const { return phase_ != JumpPhase::IDLE; }
   JumpPhase phase() const { return phase_; }
   const Eigen::Vector2d& dlengthRef() const { return dlength_ref_; }
-  const Eigen::Vector2d& thetaRef() const { return theta_ref_; }
+  const Eigen::Vector2d& thetaRef() const { return theta_ref_; }  // World-frame leg angles in all phases.
   static const char* phaseName(JumpPhase phase);
 
   static JumpAllocation allocateLeg(const Eigen::Matrix2d& jacobian, double spring_force, double desired_total_force,
@@ -95,11 +94,21 @@ public:
 
 private:
   void clearFlightState();
+  void planPreload(const ChassisState& state, const StepInput& in, const Eigen::Vector2d& theta);
+  void advancePreload(const ChassisState& state, const StepInput& in, const PhysicalModel& model, Decision& out);
+
+  struct Preload
+  {
+    double duration{ 0.0 }, theta_start{ 0.0 }, theta_target{ 0.0 }, theta_span{ 0.0 };
+    double hip_velocity{ 0.0 }, drive_velocity{ 0.0 }, drive_offset{ 0.0 };
+    Eigen::Vector2d axial_feedforward{ Eigen::Vector2d::Zero() };
+  } preload_;
 
   JumpParams params_;
   bool params_valid_{ false };
   JumpPhase phase_{ JumpPhase::IDLE };
   bool previous_request_{ false };
+  bool drive_loaded_{ false };
   bool was_air_{ false };
   bool air_extending_{ false };
   double phase_time_{ 0.0 };
@@ -108,15 +117,13 @@ private:
   double next_request_time_{ -1e9 };
   double integral_{ 0.0 };
   double air_speed_{ 0.0 };
-  double air_pitch_comp_{ 0.0 };
   double landing_blend_{ 0.0 };
   Eigen::Vector2d prev_tp_{ Eigen::Vector2d::Zero() };
-  Eigen::Vector2d prev_F_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d length_ref_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d dlength_ref_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d theta_ref_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d length_start_{ Eigen::Vector2d::Zero() };
   Eigen::Vector2d release_F_{ Eigen::Vector2d::Zero() };
-  Eigen::Vector2d air_pose_{ Eigen::Vector2d::Zero() };
+  Eigen::Vector2d air_theta_start_{ Eigen::Vector2d::Zero() };
 };
 }  // namespace rm_chassis_controllers

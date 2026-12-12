@@ -79,17 +79,24 @@ struct JumpParams
   // Switch & cadence (1)
   double cooldown{ std::numeric_limits<double>::quiet_NaN() };
 
-  // Takeoff (11)
+  // Takeoff
   double preload_length{ std::numeric_limits<double>::quiet_NaN() },
       thrust_force{ std::numeric_limits<double>::quiet_NaN() },
       thrust_length{ std::numeric_limits<double>::quiet_NaN() },
       drive_force_ramp{ std::numeric_limits<double>::quiet_NaN() };
   double drive_kp{ std::numeric_limits<double>::quiet_NaN() },
       drive_kd{ std::numeric_limits<double>::quiet_NaN() },
+      drive_momentum_gain{ std::numeric_limits<double>::quiet_NaN() },
       drive_pitch_target{ std::numeric_limits<double>::quiet_NaN() },
       drive_rate_target{ std::numeric_limits<double>::quiet_NaN() };
-  double theta_eq_launch_max{ std::numeric_limits<double>::quiet_NaN() },
-      preload_tilt_wait_max{ std::numeric_limits<double>::quiet_NaN() },
+  double preload_max_time{ std::numeric_limits<double>::quiet_NaN() },
+      preload_speed{ std::numeric_limits<double>::quiet_NaN() },
+      preload_angle_deadband{ std::numeric_limits<double>::quiet_NaN() },
+      launch_theta_bias{ std::numeric_limits<double>::quiet_NaN() },
+      launch_coast_offset{ std::numeric_limits<double>::quiet_NaN() },
+      launch_velocity_gain{ std::numeric_limits<double>::quiet_NaN() },
+      launch_pitch_gain{ std::numeric_limits<double>::quiet_NaN() },
+      theta_eq_launch_max{ std::numeric_limits<double>::quiet_NaN() },
       cone_exit_angle{ std::numeric_limits<double>::quiet_NaN() };
 
   // Airborne (16)

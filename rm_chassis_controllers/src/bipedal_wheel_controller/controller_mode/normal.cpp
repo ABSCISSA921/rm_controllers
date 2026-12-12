@@ -128,11 +128,14 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
     step_in.normal_leg_integral =
         0.5 * (leg_gains.i_gain_ * i_error_left + legs_[RIGHT]->getGains().i_gain_ * i_error_right);
     for (int side = 0; side < 2; ++side)
-      step_in.mech_angle[side] = controller->getLegState(static_cast<Side>(side)).vmc->getPos().theta;
+    {
+      const auto& vmc = *controller->getLegState(static_cast<Side>(side)).vmc;
+      step_in.filtered_world_rate[side] = vmc.getSpd().dTheta + state.x[BODY_RATE];
+    }
   }
 
   const auto previous_phase = decision_.phase;
-  decision_ = jump_.stepPhase(state, step_in);
+  decision_ = jump_.stepPhase(state, step_in, controller->lqr_config_.model);
   controller->jump_active_.store(decision_.active(), std::memory_order_release);
 
   if (previous_phase != decision_.phase)
@@ -193,27 +196,32 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
     feedback.reference[YAW] += command.z * state.dt;
     for (int i : { THETA_L, DTHETA_L, THETA_R, DTHETA_R, BODY_PITCH, BODY_RATE })
       feedback.reference[i] = equilibrium[i];
+    if (decision_.phase == JumpPhase::PRELOAD || decision_.phase == JumpPhase::DRIVE ||
+        (decision_.phase == JumpPhase::AIRBORNE && decision_.was_air))
+    {
+      feedback.reference[THETA_L] = jump_.thetaRef()[LEFT];
+      feedback.reference[THETA_R] = jump_.thetaRef()[RIGHT];
+      feedback.reference[DTHETA_L] = feedback.reference[DTHETA_R] = decision_.theta_rate_ref;
+      feedforward.head<2>().array() += decision_.wheel_feedforward;
+    }
 
     const auto leg_gains = legs_[0]->getGains();
     JumpStateMachine::ControlInput ctrl_in;
-    ctrl_in.velocity = command.x;
-    ctrl_in.wheel_radius = controller->lqr_config_.wheel_radius;
     ctrl_in.normal_gravity = model->f_gravity;
     ctrl_in.normal_leg_kp = leg_gains.p_gain_;
     ctrl_in.normal_leg_ki = leg_gains.i_gain_;
     ctrl_in.normal_leg_kd = leg_gains.d_gain_;
     ctrl_in.normal_leg_imin = leg_gains.i_min_;
     ctrl_in.normal_leg_imax = leg_gains.i_max_;
-    ctrl_in.mech_angle = step_in.mech_angle;
-    ctrl_in.eq_theta = eq_theta;
+    ctrl_in.filtered_world_rate = step_in.filtered_world_rate;
     ctrl_in.lqr_u = feedforward - gain * (state.x - feedback.reference);
 
     if (decision_.phase == JumpPhase::PRELOAD)
     {
       for (int side = 0; side < 2; ++side)
       {
-        ctrl_in.preload_pid_force[side] =
-            legs_[side]->computeCommand(decision_.length_ref[side] - state.length[side], -state.dlength[side], period);
+        ctrl_in.preload_pid_force[side] = legs_[side]->computeCommand(
+            decision_.length_ref[side] - state.length[side], jump_.dlengthRef()[side] - state.dlength[side], period);
         clamp(ctrl_in.preload_pid_force[side], -150., 150.);
       }
     }
@@ -233,7 +241,7 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
     for (int side = 0; side < 2; ++side)
     {
       const auto& vmc = *controller->getLegState(static_cast<Side>(side)).vmc;
-      ctrl_in.filtered_world_rate[side] = vmc.getSpd().dTheta + state.x[BODY_RATE];
+      ctrl_in.mech_angle[side] = vmc.getPos().theta;
       ctrl_in.leg_dq[2 * side] = controller->getJointVelocity(2 * side);
       ctrl_in.leg_dq[2 * side + 1] = controller->getJointVelocity(2 * side + 1);
       ctrl_in.wheel_dq[side] = controller->getWheelVelocity(static_cast<Side>(side));
@@ -241,7 +249,7 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
       ctrl_in.spring_forces[side] = controller->f_spring_force(state.length[side]);
     }
 
-    const JumpStateMachine::Output out = jump_.computeCommand(state, ctrl_in);
+    const JumpStateMachine::Output out = jump_.computeCommand(state, ctrl_in, controller->lqr_config_.model);
     feedback.output << out.tw[0], out.tw[1], out.tp[0], out.tp[1];
     feedback.axial_force = out.motor_force;
     feedback.active = true;
