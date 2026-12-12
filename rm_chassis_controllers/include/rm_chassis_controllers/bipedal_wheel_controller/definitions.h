@@ -122,9 +122,9 @@ struct JumpParams
   // Hardware & framework invariants
   static constexpr double kContactMaxAge = 0.01;
   static constexpr double kMotorTorqueMax = 46.0;
-  static constexpr double kMotorTorqueHighSpeed = 27.0;
-  static constexpr double kMotorDerateSpeedStart = 2.0;
-  static constexpr double kMotorDerateSpeedEnd = 10.5;
+  static constexpr double kMotorTorqueHighSpeed = 30.0;
+  static constexpr double kMotorDerateSpeedStart = 4.5;
+  static constexpr double kMotorDerateSpeedEnd = 11.0;
   static constexpr double kWheelTorqueLimit = 3.58;
   static constexpr double kSwingTorqueLimit = 12.0;
   static constexpr double kAxialForceMin = -450.0;

@@ -20,7 +20,7 @@ constexpr double kDriveWheelThetaKp = 10.0, kDriveWheelThetaKd = 0.9, kDriveWhee
 constexpr double kDriveWheelYawLimit = 0.8, kDriveWheelTorqueLimit = 3.0;
 constexpr double kAirTpLimit = 3.0, kAirTpSlew = 100.0, kFlightTimeout = 1.0;
 constexpr double kAirWheelTorqueLimit = 1.0, kAirThetaMax = 0.22;
-constexpr double kAirPitchCompMax = 0.18, kAirMechMax = 0.35;
+constexpr double kAirPitchCompNegMax = 0.06, kAirPitchCompPosMax = 0.18, kAirMechMax = 0.35;
 constexpr double kAbortSettleTime = 0.25, kLandingMaxTimeout = 1.0, kGroundTpSlew = 400.0;
 
 double bound(double x, double lo, double hi) { return std::max(lo, std::min(hi, x)); }
@@ -231,7 +231,7 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
     case JumpPhase::AIRBORNE:
     {
       if (!air_extending_)
-        air_pitch_comp_ = bound(state.x[BODY_PITCH], -kAirPitchCompMax, kAirPitchCompMax);
+        air_pitch_comp_ = bound(state.x[BODY_PITCH], -kAirPitchCompNegMax, kAirPitchCompPosMax);
       if (was_air_ && !air_extending_ && air_time_ >= params_.air_extend_start)
       {
         air_extending_ = true;
@@ -249,7 +249,7 @@ JumpStateMachine::Decision JumpStateMachine::stepPhase(const ChassisState& state
       const double theta_bound = std::max(kAirThetaMax, std::abs(params_.air_theta));
       const double world_theta_target =
           bound(params_.air_theta - params_.air_theta_vel_gain * air_speed_, -theta_bound, theta_bound);
-      const double mech_bound = std::max(kAirMechMax, theta_bound + kAirPitchCompMax);
+      const double mech_bound = std::max(kAirMechMax, theta_bound + kAirPitchCompPosMax);
       const double air_mech_target = bound(world_theta_target - air_pitch_comp_, -mech_bound, mech_bound);
       theta_ref_ = (1.0 - a_th) * air_pose_ + a_th * Eigen::Vector2d::Constant(air_mech_target);
       break;

@@ -961,7 +961,14 @@ TEST_F(JumpTest, AirborneUsesBoundedWorldVerticalAlignmentAndPreservesBodyDampin
   EXPECT_NEAR(world_aligned.tp[0], -p.air_theta_kp * 0.10, 1e-9);
   EXPECT_NEAR(world_aligned.tp[1], -p.air_theta_kp * 0.10, 1e-9);
 
-  // Large pitch beyond +/-0.18 rad saturates compensation cleanly without runaway positive feedback.
+  // Large nose-down pitch beyond +0.18 rad saturates compensation cleanly at -0.18 rad.
+  s.x[BODY_PITCH] = 0.30;
+  s.x[THETA_L] = s.x[THETA_R] = 0.30;
+  tick();
+  EXPECT_NEAR(fsm.thetaRef()[0], -0.18, 1e-12);
+  EXPECT_NEAR(fsm.thetaRef()[1], -0.18, 1e-12);
+
+  // Tail-down pitch beyond -0.06 rad saturates compensation cleanly without runaway positive feedback.
   s.x[BODY_PITCH] = -0.25;
   s.x[THETA_L] = s.x[THETA_R] = -0.25;
   tick();
@@ -970,14 +977,14 @@ TEST_F(JumpTest, AirborneUsesBoundedWorldVerticalAlignmentAndPreservesBodyDampin
   s.x[THETA_L] = s.x[THETA_R] = -0.45;
   tick(30);
   const auto sat_high = compute();
-  EXPECT_NEAR(sat_low[0], 0.18, 1e-12);
-  EXPECT_NEAR(fsm.thetaRef()[0], 0.18, 1e-12);
-  EXPECT_NEAR(sat_high.tp[0], p.air_theta_kp * 0.18, 1e-9);
-  EXPECT_NEAR(sat_high.tp[1], p.air_theta_kp * 0.18, 1e-9);
+  EXPECT_NEAR(sat_low[0], 0.06, 1e-12);
+  EXPECT_NEAR(fsm.thetaRef()[0], 0.06, 1e-12);
+  EXPECT_NEAR(sat_high.tp[0], p.air_theta_kp * 0.06, 1e-9);
+  EXPECT_NEAR(sat_high.tp[1], p.air_theta_kp * 0.06, 1e-9);
 
   // Pure body pitch rate (-0.50 rad/s) with mech == theta_ref and mech_rate == 0 receives full un-canceled air_body_kd.
   cmd.mech_angle = fsm.thetaRef();
-  s.x[THETA_L] = s.x[THETA_R] = -0.45 + 0.18;
+  s.x[THETA_L] = s.x[THETA_R] = -0.45 + 0.06;
   s.x[BODY_RATE] = -0.50;
   cmd.filtered_world_rate.setConstant(-0.50);
   tick(30);
@@ -985,12 +992,12 @@ TEST_F(JumpTest, AirborneUsesBoundedWorldVerticalAlignmentAndPreservesBodyDampin
   EXPECT_NEAR(damped.tp[0], -p.air_body_kd * 0.50, 1e-9);
   EXPECT_NEAR(damped.tp[1], -p.air_body_kd * 0.50, 1e-9);
 
-  // Entering extension (air_time >= 200 ms) latches end-of-tuck compensation (+0.18) against subsequent pitch changes.
+  // Entering extension (air_time >= 200 ms) latches end-of-tuck compensation (+0.06) against subsequent pitch changes.
   tick(80);
   s.x[BODY_PITCH] = 0.15;
   tick();
-  EXPECT_NEAR(fsm.thetaRef()[0], 0.18, 1e-12);
-  EXPECT_NEAR(fsm.thetaRef()[1], 0.18, 1e-12);
+  EXPECT_NEAR(fsm.thetaRef()[0], 0.06, 1e-12);
+  EXPECT_NEAR(fsm.thetaRef()[1], 0.06, 1e-12);
 
   // Liftoff confirmation latches body-relative mech_angle continuously without torque jump.
   fsm.reset(false);
