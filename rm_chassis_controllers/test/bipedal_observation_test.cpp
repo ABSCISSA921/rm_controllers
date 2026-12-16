@@ -36,6 +36,7 @@ JumpParams makeTestJumpParams()
   params.preload_angle_deadband = 0.015;
   params.launch_theta_bias = 0.05;
   params.launch_coast_offset = 0.035;
+  params.launch_sweep_gain = 0.22;
   params.launch_velocity_gain = 0.23;
   params.launch_pitch_gain = 4.0;
   params.cone_exit_angle = 0.27;
@@ -86,6 +87,7 @@ void setFullJumpParams(ros::NodeHandle& nh)
     { "preload_angle_deadband", defaults.preload_angle_deadband },
     { "launch_theta_bias", defaults.launch_theta_bias },
     { "launch_coast_offset", defaults.launch_coast_offset },
+    { "launch_sweep_gain", defaults.launch_sweep_gain },
     { "launch_velocity_gain", defaults.launch_velocity_gain },
     { "launch_pitch_gain", defaults.launch_pitch_gain },
     { "cone_exit_angle", defaults.cone_exit_angle },
@@ -1103,8 +1105,14 @@ TEST_F(BipedalObservationTest, SetupJumpParamsFailsFastOnMissingOrUnknownKey)
 
   ros::NodeHandle complete_ok("~jump_complete_ok");
   setFullJumpParams(complete_ok);
+  complete_ok.deleteParam("jump/launch_sweep_gain");
+  EXPECT_FALSE(configureJump(complete_ok));
+  complete_ok.setParam("jump/launch_sweep_gain", -0.05);
+  EXPECT_FALSE(configureJump(complete_ok));
+  complete_ok.setParam("jump/launch_sweep_gain", 0.25);
   complete_ok.setParam("jump/air_extend_start", 0.27);
   EXPECT_TRUE(configureJump(complete_ok));
+  EXPECT_DOUBLE_EQ(jumpParams().launch_sweep_gain, 0.25);
   EXPECT_DOUBLE_EQ(jumpParams().air_extend_start, 0.27);
 }
 

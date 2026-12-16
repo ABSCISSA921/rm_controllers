@@ -94,6 +94,7 @@ struct JumpParams
       preload_angle_deadband{ std::numeric_limits<double>::quiet_NaN() },
       launch_theta_bias{ std::numeric_limits<double>::quiet_NaN() },
       launch_coast_offset{ std::numeric_limits<double>::quiet_NaN() },
+      launch_sweep_gain{ std::numeric_limits<double>::quiet_NaN() },
       launch_velocity_gain{ std::numeric_limits<double>::quiet_NaN() },
       launch_pitch_gain{ std::numeric_limits<double>::quiet_NaN() },
       theta_eq_launch_max{ std::numeric_limits<double>::quiet_NaN() },

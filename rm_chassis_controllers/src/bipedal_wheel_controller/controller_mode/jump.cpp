@@ -51,8 +51,9 @@ bool JumpParams::valid() const
   for (double value : positive)
     if (!std::isfinite(value) || value <= 0.0)
       return false;
-  const double non_negative[] = { preload_angle_deadband, launch_velocity_gain, launch_pitch_gain, min_air_time,
-                                  air_theta_vel_gain,     air_wheel_kp,         landing_hold,      drive_momentum_gain };
+  const double non_negative[] = { preload_angle_deadband, launch_sweep_gain, launch_velocity_gain,
+                                  launch_pitch_gain,      min_air_time,      air_theta_vel_gain,
+                                  air_wheel_kp,           landing_hold,      drive_momentum_gain };
   for (double value : non_negative)
     if (!std::isfinite(value) || value < 0.0)
       return false;
@@ -117,10 +118,27 @@ void JumpStateMachine::planPreload(const ChassisState& state, const StepInput& i
       ratio * ratio + dv * dv / (preload_.hip_velocity * preload_.hip_velocity + sweep_speed * sweep_speed);
   const double weight = 1.0 / (1.0 + demand * demand);
   preload_.drive_velocity = preload_.hip_velocity + weight * dv;
-  const double projected =
+
+  // The first leg to reach the cutoff ends DRIVE. Estimate its length midway through the thrust ramp.
+  const double direct_length =
+      params_.thrust_length - kStrokeFraction * (params_.thrust_length - params_.preload_length);
+  const double length = (state.length + 0.5 * params_.drive_force_ramp * state.dlength).maxCoeff();
+  const double length_time = (length - direct_length) / params_.preload_speed;
+
+  // Recenter during the available squat only. A zero request while still rolling is a braking maneuver.
+  const double speed_ratio = std::hypot(in.velocity, preload_.hip_velocity) / sweep_speed;
+  const double rest_weight = smoothStep(length_time / params_.preload_max_time) * smoothStep(2.0 * (1.0 - speed_ratio));
+  const double stationary = eq + params_.launch_velocity_gain * dv;
+  const double moving =
       start + params_.launch_theta_bias + speed_angle - params_.launch_pitch_gain * state.x[BODY_PITCH];
-  const double coast = eq + params_.launch_coast_offset;
-  const double goal = coast + weight * (projected - coast);
+  const double tracking = moving + rest_weight * (stationary - moving);
+
+  // A trailing axle can sweep back under thrust. Scale the forward lead by hip travel in leg
+  // lengths over the preload horizon, so pushing the stick from rest produces no instant lead.
+  const double advance = preload_.hip_velocity * params_.preload_max_time / state.length.mean();
+  const double sweep = smoothStep(in.velocity / sweep_speed) * smoothStep(advance) * (start - eq);
+  const double coast = eq + params_.launch_coast_offset - params_.launch_sweep_gain * sweep;
+  const double goal = coast + weight * (tracking - coast);
   preload_.theta_target = bound(goal, eq - params_.theta_eq_launch_max, eq + params_.theta_eq_launch_max);
   const double preview = 0.5 * params_.preload_max_time;
   double angle_error = 0.0;
@@ -133,11 +151,6 @@ void JumpStateMachine::planPreload(const ChassisState& state, const StepInput& i
   // Peak acceleration of a rest-to-rest cubic is 6 |delta| / T^2. Squatting runs concurrently.
   const double correction = std::max(0.0, angle_error - params_.preload_angle_deadband);
   const double angle_time = std::sqrt(6.0 * correction / kPreloadAngularAccel);
-  // The first leg to reach the cutoff ends DRIVE. Estimate its length midway through the thrust ramp.
-  const double direct_length =
-      params_.thrust_length - kStrokeFraction * (params_.thrust_length - params_.preload_length);
-  const double length = (state.length + 0.5 * params_.drive_force_ramp * state.dlength).maxCoeff();
-  const double length_time = (length - direct_length) / params_.preload_speed;
   preload_.duration = std::min(params_.preload_max_time, std::max(angle_time, length_time));
 
   // Extra time for the squat may stretch the cubic, but must not amplify a small angular correction.

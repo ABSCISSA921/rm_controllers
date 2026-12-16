@@ -373,6 +373,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "preload_angle_deadband", &params.preload_angle_deadband },
     { "launch_theta_bias", &params.launch_theta_bias },
     { "launch_coast_offset", &params.launch_coast_offset },
+    { "launch_sweep_gain", &params.launch_sweep_gain },
     { "launch_velocity_gain", &params.launch_velocity_gain },
     { "launch_pitch_gain", &params.launch_pitch_gain },
     { "theta_eq_launch_max", &params.theta_eq_launch_max },

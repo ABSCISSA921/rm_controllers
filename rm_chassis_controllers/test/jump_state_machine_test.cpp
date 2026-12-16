@@ -29,6 +29,7 @@ JumpParams makeTestJumpParams()
   params.preload_angle_deadband = 0.015;
   params.launch_theta_bias = 0.05;
   params.launch_coast_offset = 0.035;
+  params.launch_sweep_gain = 0.22;
   params.launch_velocity_gain = 0.23;
   params.launch_pitch_gain = 4.0;
   params.cone_exit_angle = 0.27;
@@ -946,6 +947,12 @@ TEST_F(JumpTest, InvalidSlimParametersRejected)
   bad.launch_coast_offset = bad.theta_eq_launch_max + .01;
   EXPECT_FALSE(bad.valid());
   bad = p;
+  bad.launch_sweep_gain = -0.01;
+  EXPECT_FALSE(bad.valid());
+  bad = p;
+  bad.launch_sweep_gain = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(bad.valid());
+  bad = p;
   bad.launch_velocity_gain = -0.01;
   EXPECT_FALSE(bad.valid());
   bad = p;
@@ -1342,6 +1349,131 @@ TEST_F(JumpTest, DeadlineUsesPeriodAndDoesNotReplanOnTapOrCommandChange)
   EXPECT_NEAR(compute().tw.mean(), wheel, 1e-12);
   tick(1, false);
   EXPECT_NEAR(compute().tw.mean(), wheel, 1e-12);
+}
+
+TEST_F(JumpTest, StationaryPreloadCentersTheLegsAndOpposesHipDrift)
+{
+  // 22-44-41 J3: the old reference multiplied a small standing pitch by 4.25.
+  p.preload_max_time = .100;
+  p.preload_speed = .18;
+  p.preload_length = .118;
+  p.thrust_length = .305;
+  p.preload_angle_deadband = .040;
+  p.theta_eq_launch_max = .16;
+  p.launch_theta_bias = .008;
+  p.launch_pitch_gain = 4.25;
+  p.launch_velocity_gain = .24;
+  fsm.configure(p);
+  cmd.request = true;
+  cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
+  s.x[THETA_L] = s.x[THETA_R] = -.035;
+  s.x[BODY_PITCH] = .029;
+  s.length.setConstant(.152);
+  const auto reference = [&](double rate) {
+    fsm.reset(false);
+    cmd.filtered_world_rate.setConstant(rate);
+    tick(100, false);
+    EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+    const double angle = fsm.thetaRef().mean();
+    tick(1, false);
+    EXPECT_EQ(out.phase, JumpPhase::DRIVE);
+    return angle;
+  };
+  const double centered = reference(0.);
+  // The leg-length plan uses 100 ms. The independent angle plan sets the amplitude.
+  const double angle_time_sq = 6. * (.044 + .035 - p.preload_angle_deadband) / 90.;
+  EXPECT_NEAR(centered, -.035 + (.044 + .035) * angle_time_sq / (angle_time_sq + .030 * .030), 1.e-10);
+  // Equal wheel speeds, opposite hip speeds due to leg swing.
+  EXPECT_LT(reference(.60), centered);
+  EXPECT_GT(reference(-.60), centered);
+}
+
+TEST_F(JumpTest, LargeInitialSweepChangesTheTargetWithoutBypassingHandover)
+{
+  // 22-46-55 J16: at the same full-stick command, vary only the sweep correction.
+  p.preload_max_time = .100;
+  p.preload_speed = .18;
+  p.theta_eq_launch_max = .16;
+  p.launch_theta_bias = .008;
+  p.launch_coast_offset = .035;
+  p.launch_pitch_gain = 4.25;
+  p.launch_velocity_gain = .24;
+  s.length.setConstant(.15);
+  s.x[V] = 1.25;
+  s.x[BODY_PITCH] = .052;
+  s.x[THETA_L] = s.x[THETA_R] = .385;
+  cmd.request = true;
+  cmd.velocity = 2.22;
+  cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
+  const auto reference = [&](double gain) {
+    p.launch_sweep_gain = gain;
+    fsm.configure(p);
+    fsm.reset(false);
+    tick(100, false);
+    EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
+    const double angle = fsm.thetaRef().mean();
+    tick(1, false);  // The deliberately frozen state never tracked the new reference.
+    EXPECT_EQ(out.phase, JumpPhase::LANDING);
+    return angle;
+  };
+  const double before = reference(0.);
+  const double after = reference(.22);
+  EXPECT_GT(before, .08);
+  EXPECT_LT(std::abs(after), .05);
+
+  // A full stick alone does not imply forward travel.
+  s.x[V] = 0.;
+  const double from_rest = reference(0.);
+  EXPECT_NEAR(reference(.22), from_rest, 1.e-12);
+}
+
+TEST_F(JumpTest, ReverseAndBrakingKeepTheOriginalCoastingReference)
+{
+  p.preload_max_time = .100;
+  p.preload_speed = .18;
+  p.theta_eq_launch_max = .16;
+  p.preload_angle_deadband = .040;
+  p.launch_theta_bias = .008;
+  p.launch_velocity_gain = .24;
+  p.launch_pitch_gain = 4.25;
+  fsm.configure(p);
+  cmd.request = true;
+  cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
+  s.length.setConstant(.15);
+  s.x[V] = -.6;
+  s.x[THETA_L] = s.x[THETA_R] = -.20;
+  s.x[BODY_PITCH] = -.04;
+  for (const double velocity : { -2.2, 0. })
+  {
+    cmd.velocity = velocity;
+    const double dv = velocity - s.x[V];
+    const double demand = std::pow(.24 * dv / .16, 2) + dv * dv / (.6 * .6 + .24 * .24);
+    const double projected = -.20 + .008 - .24 * dv + 4.25 * .04;
+    const double coast = .044 + p.launch_coast_offset;
+    const double goal = coast + (projected - coast) / (1. + demand * demand);
+    fsm.reset(false);
+    tick(100, false);
+    ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
+    EXPECT_NEAR(fsm.thetaRef().mean(), -.20 + (goal + .20) * .01 / .0109, 1.e-10);
+  }
+}
+
+TEST_F(JumpTest, AlignedCrouchSkipsStationaryRecentering)
+{
+  p.preload_max_time = .100;
+  p.preload_speed = .18;
+  p.preload_length = .118;
+  p.thrust_length = .305;
+  p.theta_eq_launch_max = .16;
+  p.launch_theta_bias = .008;
+  p.preload_angle_deadband = .040;
+  fsm.configure(p);
+  s.length.setConstant(.125);
+  cmd.request = true;
+  cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .055;
+  tick(1, false);
+  EXPECT_EQ(out.phase, JumpPhase::DRIVE);
+  EXPECT_DOUBLE_EQ(out.theta_rate_ref, 0.);
 }
 
 TEST_F(JumpTest, FullStickStartsCorrectionImmediatelyAndUsesAtMostThePlannedTime)
