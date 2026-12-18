@@ -26,6 +26,7 @@
 
 #include "bipedal_wheel_controller/helper_functions.h"
 #include "bipedal_wheel_controller/definitions.h"
+#include "bipedal_wheel_controller/controller_mode/jump.h"
 #include "bipedal_wheel_controller/controller_mode/mode_manager.h"
 #include "bipedal_wheel_controller/vmc/VMC.h"
 
@@ -40,6 +41,7 @@ public:
   BipedalController() = default;
   const Config &getLqrConfig() const { return lqr_config_; }
   const ControlParams &getActionParams() const { return action_params_; }
+  const JumpParams& getJumpParams() const { return jump_params_; }
   int getBalanceMode() const { return balance_mode_; }
   bool init(hardware_interface::RobotHW *robot_hw, ros::NodeHandle &root_nh, ros::NodeHandle &controller_nh) override;
   void moveJoint(const ros::Time &time, const ros::Duration &period) override;
@@ -80,6 +82,7 @@ private:
   void publishMode();
   void publishCompatibilityStatus(const ros::Time &time);
   ControlParams action_params_;
+  JumpParams jump_params_;
   VelocityKalmanFilter velocity_kf_;
   ContactEstimator contact_estimator_;
   bool contact_estimator_enabled_{ false };

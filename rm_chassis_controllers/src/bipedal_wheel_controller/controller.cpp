@@ -357,68 +357,20 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
 
   JumpParams params;
   ros::NodeHandle nh(controller_nh, "jump");
-  const std::pair<const char*, double*> fields[] = {
-    { "cooldown", &params.cooldown },
-    { "preload_length", &params.preload_length },
-    { "thrust_force", &params.thrust_force },
-    { "thrust_length", &params.thrust_length },
-    { "drive_force_ramp", &params.drive_force_ramp },
-    { "drive_kp", &params.drive_kp },
-    { "drive_kd", &params.drive_kd },
-    { "drive_momentum_gain", &params.drive_momentum_gain },
-    { "drive_pitch_target", &params.drive_pitch_target },
-    { "drive_rate_target", &params.drive_rate_target },
-    { "preload_max_time", &params.preload_max_time },
-    { "preload_speed", &params.preload_speed },
-    { "preload_tracking_kp", &params.preload_tracking_kp },
-    { "preload_angle_deadband", &params.preload_angle_deadband },
-    { "launch_theta_bias", &params.launch_theta_bias },
-    { "launch_coast_offset", &params.launch_coast_offset },
-    { "launch_sweep_gain", &params.launch_sweep_gain },
-    { "launch_velocity_gain", &params.launch_velocity_gain },
-    { "launch_pitch_gain", &params.launch_pitch_gain },
-    { "theta_eq_launch_max", &params.theta_eq_launch_max },
-    { "cone_exit_angle", &params.cone_exit_angle },
-    { "release_time", &params.release_time },
-    { "min_air_time", &params.min_air_time },
-    { "tuck_length", &params.tuck_length },
-    { "air_tuck_time", &params.air_tuck_time },
-    { "air_extend", &params.air_extend },
-    { "air_extend_start", &params.air_extend_start },
-    { "air_extend_time", &params.air_extend_time },
-    { "air_kp", &params.air_kp },
-    { "air_kd", &params.air_kd },
-    { "air_theta", &params.air_theta },
-    { "air_theta_vel_gain", &params.air_theta_vel_gain },
-    { "air_theta_time", &params.air_theta_time },
-    { "air_theta_kp", &params.air_theta_kp },
-    { "air_theta_kd", &params.air_theta_kd },
-    { "air_body_kd", &params.air_body_kd },
-    { "air_wheel_kp", &params.air_wheel_kp },
-    { "landing_hold", &params.landing_hold },
-    { "landing_v_hold", &params.landing_v_hold },
-    { "landing_v_blend", &params.landing_v_blend },
-    { "landing_kp_init", &params.landing_kp_init },
-    { "landing_kd", &params.landing_kd },
-    { "landing_shrink_time", &params.landing_shrink_time },
-    { "landing_pitch_kp", &params.landing_pitch_kp },
-    { "landing_pitch_kd", &params.landing_pitch_kd }
-  };
+  const auto& fields = JumpParams::fields();
   for (const auto& field : fields)
   {
-    if (!nh.getParam(field.first, *field.second))
+    if (!nh.getParam(field.name, params.*(field.member)))
     {
-      ROS_ERROR("Jump parameter '%s' is missing or not numeric (namespace: %s)", field.first,
+      ROS_ERROR("Jump parameter '%s' is missing or not numeric (namespace: %s)", field.name,
                 nh.getNamespace().c_str());
       return false;
     }
   }
   for (const auto& entry : jump_map)
   {
-    const bool known = std::any_of(std::begin(fields), std::end(fields),
-                                   [&entry](const std::pair<const char*, double*>& field) {
-                                     return entry.first == field.first;
-                                   });
+    const bool known = std::any_of(fields.begin(), fields.end(),
+                                   [&entry](const JumpParams::FieldSpec& field) { return entry.first == field.name; });
     if (!known)
     {
       ROS_ERROR("Unknown jump parameter '%s' (namespace: %s)", entry.first.c_str(), nh.getNamespace().c_str());
@@ -430,7 +382,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     ROS_ERROR("Invalid jump parameters (namespace: %s)", nh.getNamespace().c_str());
     return false;
   }
-  action_params_.jump = params;
+  jump_params_ = params;
   return true;
 }
 

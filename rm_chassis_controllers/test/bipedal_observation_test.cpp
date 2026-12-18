@@ -72,55 +72,8 @@ void setFullJumpParams(ros::NodeHandle& nh)
 {
   const JumpParams defaults = makeTestJumpParams();
   ros::NodeHandle jump(nh, "jump");
-  const std::pair<const char*, double> fields[] = {
-    { "cooldown", defaults.cooldown },
-    { "preload_length", defaults.preload_length },
-    { "thrust_force", defaults.thrust_force },
-    { "thrust_length", defaults.thrust_length },
-    { "drive_force_ramp", defaults.drive_force_ramp },
-    { "drive_kp", defaults.drive_kp },
-    { "drive_kd", defaults.drive_kd },
-    { "drive_momentum_gain", defaults.drive_momentum_gain },
-    { "drive_pitch_target", defaults.drive_pitch_target },
-    { "drive_rate_target", defaults.drive_rate_target },
-    { "theta_eq_launch_max", defaults.theta_eq_launch_max },
-    { "preload_max_time", defaults.preload_max_time },
-    { "preload_speed", defaults.preload_speed },
-    { "preload_tracking_kp", defaults.preload_tracking_kp },
-    { "preload_angle_deadband", defaults.preload_angle_deadband },
-    { "launch_theta_bias", defaults.launch_theta_bias },
-    { "launch_coast_offset", defaults.launch_coast_offset },
-    { "launch_sweep_gain", defaults.launch_sweep_gain },
-    { "launch_velocity_gain", defaults.launch_velocity_gain },
-    { "launch_pitch_gain", defaults.launch_pitch_gain },
-    { "cone_exit_angle", defaults.cone_exit_angle },
-    { "release_time", defaults.release_time },
-    { "min_air_time", defaults.min_air_time },
-    { "tuck_length", defaults.tuck_length },
-    { "air_tuck_time", defaults.air_tuck_time },
-    { "air_extend", defaults.air_extend },
-    { "air_extend_start", defaults.air_extend_start },
-    { "air_extend_time", defaults.air_extend_time },
-    { "air_kp", defaults.air_kp },
-    { "air_kd", defaults.air_kd },
-    { "air_theta", defaults.air_theta },
-    { "air_theta_vel_gain", defaults.air_theta_vel_gain },
-    { "air_theta_time", defaults.air_theta_time },
-    { "air_theta_kp", defaults.air_theta_kp },
-    { "air_theta_kd", defaults.air_theta_kd },
-    { "air_body_kd", defaults.air_body_kd },
-    { "air_wheel_kp", defaults.air_wheel_kp },
-    { "landing_hold", defaults.landing_hold },
-    { "landing_v_hold", defaults.landing_v_hold },
-    { "landing_v_blend", defaults.landing_v_blend },
-    { "landing_kp_init", defaults.landing_kp_init },
-    { "landing_kd", defaults.landing_kd },
-    { "landing_shrink_time", defaults.landing_shrink_time },
-    { "landing_pitch_kp", defaults.landing_pitch_kp },
-    { "landing_pitch_kd", defaults.landing_pitch_kd }
-  };
-  for (const auto& field : fields)
-    jump.setParam(field.first, field.second);
+  for (const auto& field : JumpParams::fields())
+    jump.setParam(field.name, defaults.*(field.member));
 }
 }  // namespace
 
@@ -234,7 +187,7 @@ protected:
     controller_.legCmd_ = .15;
     controller_.balance_mode_ = NORMAL;
     controller_.complete_stand_ = true;
-    controller_.action_params_.jump = makeTestJumpParams();
+    controller_.jump_params_ = makeTestJumpParams();
     ASSERT_TRUE(configureInstallation());
     stageGain(config.coeffs, config.q, config.r);
     normal_.reset(new Normal(&controller_, {&leg_l_, &leg_r_}, &roll_));
@@ -245,7 +198,7 @@ protected:
   ChassisState &state() { return controller_.chassis_state_; }
   NormalFeedback &feedback() { return controller_.normal_feedback_; }
   Config &config() { return controller_.lqr_config_; }
-  JumpParams& jumpParams() { return controller_.action_params_.jump; }
+  JumpParams& jumpParams() { return controller_.jump_params_; }
   bool configureJump(ros::NodeHandle& nh)
   {
     return controller_.setupJumpParams(nh);
@@ -1724,6 +1677,124 @@ TEST_F(BipedalObservationTest, AirborneGateSuppressesWheelVelocityBeforeContactD
   }
   EXPECT_TRUE(state().velocity_valid);
   EXPECT_LT(std::abs(state().x[V]), .05);
+}
+
+TEST_F(BipedalObservationTest, JumpStartupAndReentryConsumeExistingHighLevel)
+{
+  jumpLengths(.12, .12);
+  jump(true);
+  for (int k = 0; k < 6; ++k)
+  {
+    observe(10. + k * .001);
+    execute();
+    EXPECT_FALSE(normal_->jumpDecision().active());
+  }
+
+  jump(false);
+  observe(10.006);
+  execute();
+  jump(true);
+  observe(10.007);
+  execute();
+  ASSERT_TRUE(normal_->jumpDecision().active());
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+
+  reenter();
+  observe(10.008);
+  execute();
+  EXPECT_FALSE(normal_->jumpDecision().active());
+  observe(10.009);
+  execute();
+  EXPECT_FALSE(normal_->jumpDecision().active());
+}
+
+TEST_F(BipedalObservationTest, JumpRejectionConsumesEdgeUntilNextRisingEdge)
+{
+  jumpLengths(.12, .12);
+  observe(10.);
+  execute();
+
+  // Hold pitch at 0.25 rad so Normal::execute does not auto-restore complete_stand_ while staying in NORMAL.
+  controller_.setCompleteStand(false);
+  state().pitch = .25;
+  jump(true);
+  observe(10.001);
+  execute();
+  EXPECT_EQ(controller_.getBalanceMode(), NORMAL);
+  EXPECT_FALSE(normal_->jumpDecision().active());
+
+  state().pitch = 0.;
+  for (int k = 2; k <= 21; ++k)
+  {
+    observe(10. + k * .001);
+    execute();
+    EXPECT_FALSE(normal_->jumpDecision().active());
+  }
+  EXPECT_TRUE(controller_.getCompleteStand());
+
+  jump(false);
+  observe(10.022);
+  execute();
+  jump(true);
+  observe(10.023);
+  execute();
+  EXPECT_TRUE(normal_->jumpDecision().active());
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
+}
+
+TEST_F(BipedalObservationTest, JumpCooldownRejectsEarlyReentryAndAllowsFreshEdgeAfterCooldown)
+{
+  jumpLengths(.15, .15);
+  double t = 10.;
+  observe(t);
+  execute();
+
+  t += .001;
+  jump(true);
+  observe(t);
+  execute();
+  ASSERT_TRUE(normal_->jumpDecision().active());
+  jump(false);
+  // At the handover deadline the legs have no thrust stroke left. End this request through LAND_ABORT.
+  jumpLengths(.26, .26);
+
+  for (int k = 0; k < 400; ++k)
+  {
+    t += .001;
+    observe(t);
+    execute();
+    if (!normal_->jumpDecision().active())
+      break;
+  }
+  ASSERT_FALSE(normal_->jumpDecision().active());
+  ASSERT_TRUE(normal_->jumpDecision().returned_idle);
+  const double idle_time = t;
+  jumpLengths(.15, .15);
+
+  // Fresh rising edge during cooldown must be rejected and consumed.
+  t = idle_time + 0.5 * jumpParams().cooldown;
+  jump(true);
+  observe(t);
+  execute();
+  EXPECT_FALSE(normal_->jumpDecision().active());
+
+  // Advancing past cooldown with jump still held high must not replay.
+  t = idle_time + jumpParams().cooldown + 0.1;
+  observe(t);
+  execute();
+  EXPECT_FALSE(normal_->jumpDecision().active());
+
+  // Fresh rising edge after cooldown launches cleanly.
+  t += .001;
+  jump(false);
+  observe(t);
+  execute();
+  t += .001;
+  jump(true);
+  observe(t);
+  execute();
+  EXPECT_TRUE(normal_->jumpDecision().active());
+  EXPECT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
 }
 } // namespace rm_chassis_controllers
 

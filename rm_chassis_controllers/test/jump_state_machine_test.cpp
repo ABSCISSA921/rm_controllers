@@ -67,7 +67,7 @@ protected:
   struct TestCommand
   {
     double time{ 0.0 };
-    bool request{ false }, ready{ false }, blocked{ false }, ground_allowed{ false };
+    bool trigger{ false };
     double velocity{ 0.0 }, ordinary_length{ 0.15 };
     double normal_gravity{ 125.0 }, normal_leg_kp{ 700.0 }, normal_leg_ki{ 80.0 }, normal_leg_kd{ 55.0 };
     double normal_leg_imax{ 10.0 }, normal_leg_imin{ -10.0 }, normal_leg_integral{ 0.0 }, roll_force{ 0.0 };
@@ -79,21 +79,24 @@ protected:
     Eigen::Vector2d wheel_dq{ Eigen::Vector2d::Zero() };
     State10 equilibrium{ State10::Zero() };
 
+    JumpStateMachine::CommonInput common() const
+    {
+      JumpStateMachine::CommonInput in;
+      in.velocity = velocity;
+      in.normal_gravity = normal_gravity;
+      in.normal_leg = { normal_leg_kp, normal_leg_ki, normal_leg_kd, normal_leg_imin, normal_leg_imax };
+      in.eq_theta << equilibrium[THETA_L], equilibrium[THETA_R];
+      in.mech_angle = mech_angle;
+      in.filtered_world_rate = filtered_world_rate;
+      return in;
+    }
+
     JumpStateMachine::StepInput step() const
     {
       JumpStateMachine::StepInput in;
       in.time = time;
-      in.request = request;
-      in.ready = ready;
-      in.blocked = blocked;
-      in.ground_allowed = ground_allowed;
-      in.velocity = velocity;
+      in.trigger = trigger;
       in.ordinary_length = ordinary_length;
-      in.eq_theta << equilibrium[THETA_L], equilibrium[THETA_R];
-      in.filtered_world_rate = filtered_world_rate;
-      in.normal_gravity = normal_gravity;
-      in.normal_leg_imin = normal_leg_imin;
-      in.normal_leg_imax = normal_leg_imax;
       in.normal_leg_integral = normal_leg_integral;
       return in;
     }
@@ -102,17 +105,9 @@ protected:
                                         const Eigen::Vector2d& sp) const
     {
       JumpStateMachine::ControlInput in;
-      in.normal_gravity = normal_gravity;
-      in.normal_leg_kp = normal_leg_kp;
-      in.normal_leg_ki = normal_leg_ki;
-      in.normal_leg_kd = normal_leg_kd;
-      in.normal_leg_imin = normal_leg_imin;
-      in.normal_leg_imax = normal_leg_imax;
       in.roll_force = roll_force;
       in.preload_pid_force = preload_pid_force;
       in.turning_force = turning_force;
-      in.mech_angle = mech_angle;
-      in.filtered_world_rate = filtered_world_rate;
       in.leg_dq = leg_dq;
       in.wheel_dq = wheel_dq;
       in.lqr_u = u;
@@ -145,7 +140,6 @@ protected:
     fsm.configure(p);
     s = ChassisState{};
     cmd = TestCommand{};
-    cmd.ready = cmd.ground_allowed = true;
     cmd.ordinary_length = 0.15;
     cmd.normal_gravity = 125.0;
     cmd.normal_leg_kp = 700.0;
@@ -176,12 +170,12 @@ protected:
 
   JumpStateMachine::Output compute()
   {
-    return fsm.computeCommand(s, cmd.ctrl(lqr_u, J, springs), model);
+    return fsm.computeCommand(s, cmd.common(), cmd.ctrl(lqr_u, J, springs), model);
   }
 
   JumpStateMachine::Output computeWith(const std::array<Eigen::Matrix2d, 2>& jac)
   {
-    return fsm.computeCommand(s, cmd.ctrl(lqr_u, jac, springs), model);
+    return fsm.computeCommand(s, cmd.common(), cmd.ctrl(lqr_u, jac, springs), model);
   }
 
   void tick(int count = 1, bool with_compute = true)
@@ -190,7 +184,8 @@ protected:
     {
       cmd.time += s.dt;
       s.contact.sample_time = cmd.time - s.dt;
-      out = fsm.stepPhase(s, cmd.step(), model);
+      out = fsm.stepPhase(s, cmd.common(), cmd.step(), model);
+      cmd.trigger = false;
       if (with_compute && out.active())
         compute();
     }
@@ -198,7 +193,7 @@ protected:
 
   void enterDrive()
   {
-    cmd.request = true;
+    cmd.trigger = true;
     tick(41);
     ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   }
@@ -216,38 +211,50 @@ protected:
   }
 };
 
-TEST_F(JumpTest, StartupAndReentryConsumeExistingHighLevel)
+TEST_F(JumpTest, TriggerRejectedWhenPhysicalOrConfigPreconditionsFailAndResetClearsActiveJump)
 {
-  fsm.reset(true);
-  cmd.request = true;
-  tick(10);
-  EXPECT_FALSE(out.active());
-  cmd.request = false;
+  fsm.configure(JumpParams{});
+  cmd.trigger = true;
   tick();
-  cmd.request = true;
+  EXPECT_FALSE(out.active());
+
+  fsm.configure(p);
+  contact(ContactState::AIRBORNE);
+  cmd.trigger = true;
+  tick();
+  EXPECT_FALSE(out.active());
+
+  contact(ContactState::CONTACT);
+  s.length << 0.08, 0.12;
+  cmd.trigger = true;
+  tick();
+  EXPECT_FALSE(out.active());
+
+  s.length.setConstant(0.12);
+  s.velocity_valid = false;
+  cmd.trigger = true;
+  tick();
+  EXPECT_FALSE(out.active());
+
+  s.velocity_valid = true;
+  s.dt = 0.0;
+  cmd.time += 0.001;
+  s.contact.sample_time = cmd.time - 0.001;
+  out = fsm.stepPhase(s, cmd.common(), { cmd.time, true, cmd.ordinary_length, 0.0 }, model);
+  EXPECT_FALSE(out.active());
+
+  s.dt = 0.001;
+  cmd.trigger = true;
   tick();
   ASSERT_TRUE(out.active());
   EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
-  fsm.reset(true);
+  fsm.reset();
+  EXPECT_FALSE(fsm.active());
+  EXPECT_EQ(fsm.phase(), JumpPhase::IDLE);
+  EXPECT_TRUE(fsm.dlengthRef().isZero(1e-12));
+  EXPECT_TRUE(fsm.thetaRef().isZero(1e-12));
   tick();
   EXPECT_FALSE(out.active());
-}
-
-TEST_F(JumpTest, RejectionConsumesEdgeUntilNextRisingEdge)
-{
-  cmd.ready = false;
-  cmd.request = true;
-  tick();
-  EXPECT_FALSE(out.active());
-  cmd.ready = true;
-  tick(20);
-  EXPECT_FALSE(out.active());
-  cmd.request = false;
-  tick();
-  cmd.request = true;
-  tick();
-  EXPECT_TRUE(out.active());
-  EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
 }
 
 TEST_F(JumpTest, PreloadAndAirborneRetractionUseIndependentTargets)
@@ -255,7 +262,7 @@ TEST_F(JumpTest, PreloadAndAirborneRetractionUseIndependentTargets)
   p.preload_length = 0.16;
   p.tuck_length = 0.12;
   fsm.configure(p);
-  cmd.request = true;
+  cmd.trigger = true;
   s.length.setConstant(p.tuck_length);
   tick(40);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -308,7 +315,7 @@ TEST_F(JumpTest, DelayedTakeoffKeepsWaitingBeforeConfirmedFlightAndLanding)
 
 TEST_F(JumpTest, PreloadUpdatesClearanceWithoutMovingTheDriveDeadline)
 {
-  cmd.request = true;
+  cmd.trigger = true;
   tick(39, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   EXPECT_NEAR(out.length_ref[0], p.preload_length, 1e-12);
@@ -331,10 +338,10 @@ TEST_F(JumpTest, AirborneTuckContinuesAcrossEarlyAndDelayedConfirmation)
   for (int confirmation_tick : { 1, 25, 50, 100, 160 })
   {
     SCOPED_TRACE(confirmation_tick);
-    fsm.reset(false);
+    fsm.reset();
     s.length.setConstant(p.preload_length);
     contact(ContactState::CONTACT);
-    cmd.request = true;
+    cmd.trigger = true;
     tick(41, false);
     ASSERT_EQ(out.phase, JumpPhase::DRIVE);
     const Eigen::Vector2d drive_reference = out.length_ref;
@@ -422,7 +429,7 @@ TEST_F(JumpTest, CancellationStartsFromPreviousReferenceInPreloadAndDrive)
   p.preload_max_time = 0.05;
   fsm.configure(p);
   s.length.setConstant(0.18);
-  cmd.request = true;
+  cmd.trigger = true;
   tick(50, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   const Eigen::Vector2d preload_reference = out.length_ref;
@@ -432,7 +439,8 @@ TEST_F(JumpTest, CancellationStartsFromPreviousReferenceInPreloadAndDrive)
   EXPECT_FALSE(out.was_air);
   EXPECT_TRUE(out.length_ref.isApprox(preload_reference, 1e-12));
 
-  fsm.reset(false);
+  fsm.reset();
+  cmd.trigger = true;
   contact(ContactState::CONTACT);
   p.preload_max_time = 0.04;
   fsm.configure(p);
@@ -521,12 +529,11 @@ TEST_F(JumpTest, PureConfirmedTouchdownRejects100msUnconfirmedCandidatePulses)
   EXPECT_TRUE(out.entered_landing);
 }
 
-TEST_F(JumpTest, TapRequestCompletesFullFlightAnd250msFilteredIdleDwell)
+TEST_F(JumpTest, TapTriggerCompletesFullFlightAndCanRestartAfterLanding)
 {
-  cmd.request = true;
+  cmd.trigger = true;
   tick();
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
-  cmd.request = false;  // Released immediately.
   tick(40);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
 
@@ -555,14 +562,8 @@ TEST_F(JumpTest, TapRequestCompletesFullFlightAnd250msFilteredIdleDwell)
   EXPECT_FALSE(out.active());
   EXPECT_TRUE(saw_returned_idle);
 
-  // Respect cooldown before second jump, then allow re-entry after cooldown.
-  cmd.request = true;
-  tick();
-  EXPECT_FALSE(out.active());
-  cmd.time += p.cooldown + 0.1;
-  cmd.request = false;
-  tick();
-  cmd.request = true;
+  // Pure single-jump executor immediately accepts a fresh trigger after returning to IDLE.
+  cmd.trigger = true;
   tick();
   EXPECT_TRUE(out.active());
   EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -572,7 +573,7 @@ TEST_F(JumpTest, MovingJumpAdmitsWithoutBrakingAndHoldsLandingKfVelocity)
 {
   s.x[V] = 2.0;
   cmd.velocity = 2.0;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(41);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   EXPECT_NEAR(out.v_ref, 2.0, 1e-12);
@@ -601,7 +602,7 @@ TEST_F(JumpTest, UnreachableAngleAtDeadlineAndDriveConeExitCancelWithoutLaterJum
 {
   // A failed handover consumes this request even if the posture improves later.
   s.x[THETA_L] = s.x[THETA_R] = -0.20;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(40);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   tick();
@@ -614,8 +615,7 @@ TEST_F(JumpTest, UnreachableAngleAtDeadlineAndDriveConeExitCancelWithoutLaterJum
   EXPECT_EQ(out.phase, JumpPhase::IDLE);
 
   // Reset and verify DRIVE cone_exit_angle aborts safely to LANDING without takeoff.
-  fsm.reset(false);
-  cmd.time += p.cooldown + 0.1;
+  fsm.reset();
   s.x[THETA_L] = s.x[THETA_R] = 0.0;
   enterDrive();
   s.x[THETA_L] = p.cone_exit_angle + 0.01;
@@ -688,7 +688,7 @@ TEST_F(JumpTest, CancellationBeforeThrustLoadingDoesNotStartAirControl)
 
 TEST_F(JumpTest, PreloadToDriveSymmetrizesTpAndDriveSyncsAsymmetricLegs)
 {
-  cmd.request = true;
+  cmd.trigger = true;
   lqr_u << 0.0, 0.0, 4.0, -4.0;
   tick(40);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -701,7 +701,7 @@ TEST_F(JumpTest, PreloadToDriveSymmetrizesTpAndDriveSyncsAsymmetricLegs)
   s.x[THETA_R] = 0.05;
   cmd.time += s.dt;
   s.contact.sample_time = cmd.time - s.dt;
-  out = fsm.stepPhase(s, cmd.step(), model);
+  out = fsm.stepPhase(s, cmd.common(), cmd.step(), model);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   const auto first_out = compute();
   EXPECT_DOUBLE_EQ(first_out.tp[0], first_out.tp[1]);
@@ -711,7 +711,7 @@ TEST_F(JumpTest, PreloadToDriveSymmetrizesTpAndDriveSyncsAsymmetricLegs)
   {
     cmd.time += s.dt;
     s.contact.sample_time = cmd.time - s.dt;
-    out = fsm.stepPhase(s, cmd.step(), model);
+    out = fsm.stepPhase(s, cmd.common(), cmd.step(), model);
     drive_out = compute();
   }
   EXPECT_GT(drive_out.tp[0], drive_out.tp[1]);
@@ -788,12 +788,13 @@ TEST_F(JumpTest, TimeBasedAirborneTuckAndExtendIsSmoothAndImuDriftFree)
     ChassisState st = s;
     st.linear_acc.z = acc_z;
     TestCommand c = cmd;
-    c.request = true;
+    c.trigger = true;
     auto stepOne = [&]() {
       c.time += st.dt;
       st.contact.sample_time = c.time - st.dt;
-      const auto dec = local_fsm.stepPhase(st, c.step(), model);
-      local_fsm.computeCommand(st, c.ctrl(lqr_u, J, springs), model);
+      const auto dec = local_fsm.stepPhase(st, c.common(), c.step(), model);
+      c.trigger = false;
+      local_fsm.computeCommand(st, c.common(), c.ctrl(lqr_u, J, springs), model);
       return dec;
     };
     for (int i = 0; i < 41; ++i)
@@ -853,10 +854,9 @@ TEST_F(JumpTest, LandingCompletesSmoothlyToIdleWithMaxTimeoutFallback)
   EXPECT_TRUE(out.returned_idle);
 
   // Even if contact never confirms, LANDING exits at kLandingMaxTimeout (1.0 s).
-  fsm.reset(false);
+  fsm.reset();
   s.x[V] = 0.0;
   s.length.setConstant(p.preload_length);
-  cmd.time += p.cooldown + 0.1;
   enterAirborne();
   tick(1000);  // kFlightTimeout -> LANDING
   ASSERT_EQ(out.phase, JumpPhase::LANDING);
@@ -878,7 +878,7 @@ TEST_F(JumpTest, PreloadDriveAndLandingHonorNormalGravityAndSymmetricIntegral)
   cmd.normal_leg_integral = -25.0;
   cmd.ordinary_length = 0.15;
   s.length.setConstant(0.18);
-  cmd.request = true;
+  cmd.trigger = true;
 
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -904,14 +904,12 @@ TEST_F(JumpTest, PreloadDriveAndLandingHonorNormalGravityAndSymmetricIntegral)
   EXPECT_GE(out.integral, cmd.normal_leg_imin);
 
   // DRIVE thrust ramp starts from normal_gravity.
-  fsm.reset(false);
+  fsm.reset();
   p.preload_max_time = 0.04;
   fsm.configure(p);
-  cmd.time += p.cooldown + 0.1;
   s.length.setConstant(p.preload_length);
-  cmd.request = false;
   tick(1, false);
-  cmd.request = true;
+  cmd.trigger = true;
   tick(41, false);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   const auto drive_out = compute();
@@ -923,14 +921,14 @@ TEST_F(JumpTest, PreloadDriveAndLandingHonorNormalGravityAndSymmetricIntegral)
 TEST_F(JumpTest, PreloadToDriveClampsOversizedTpAndAirborneMatchesWheelSpeedAndTheta)
 {
   // Oversized negative PRELOAD Tp (-25 Nm) must be clamped to -kSwingTorqueLimit on PRELOAD -> DRIVE.
-  cmd.request = true;
+  cmd.trigger = true;
   lqr_u << 0.0, 0.0, -25.0, -25.0;
   tick(40);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   lqr_u.setZero();
   cmd.time += s.dt;
   s.contact.sample_time = cmd.time - s.dt;
-  out = fsm.stepPhase(s, cmd.step(), model);
+  out = fsm.stepPhase(s, cmd.common(), cmd.step(), model);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   const auto drive_first = compute();
   EXPECT_GE(drive_first.tp[0], -JumpParams::kSwingTorqueLimit - 1e-9);
@@ -940,12 +938,10 @@ TEST_F(JumpTest, PreloadToDriveClampsOversizedTpAndAirborneMatchesWheelSpeedAndT
   // and velocity-adaptive air_theta target.
   p.air_theta = 0.03;
   fsm.configure(p);
-  fsm.reset(false);
-  cmd.time += p.cooldown + 0.1;
+  fsm.reset();
   s.length.setConstant(p.preload_length);
   s.x[V] = 2.2;
   cmd.velocity = 2.2;
-  cmd.request = false;
   tick();
   enterDrive();
   // Mid-DRIVE kinematic velocity dip must not overwrite the pre-DRIVE latched horizontal speed.
@@ -1083,7 +1079,7 @@ TEST_F(JumpTest, ConfigurableTimingAndAirGainsControlStateMachine)
   p.air_wheel_kp = 0.20;
   p.landing_hold = 0.020;
   fsm.configure(p);
-  fsm.reset(false);
+  fsm.reset();
 
   s.x[V] = 1.5;
   cmd.velocity = 1.5;
@@ -1176,10 +1172,8 @@ TEST_F(JumpTest, AirborneTracksWorldAngleThroughExtensionAndLimitsMechanicalTrav
   EXPECT_NEAR(compute().tp.mean(), -.5 * p.air_body_kd - .25 * p.air_theta_kd, 1e-9);
 
   // Liftoff confirmation starts the ramp from the measured world pose.
-  fsm.reset(false);
-  cmd.time += p.cooldown + 0.1;
+  fsm.reset();
   contact(ContactState::CONTACT);
-  cmd.request = false;
   tick(1, false);
   s.length.setConstant(p.preload_length);
   s.x[BODY_PITCH] = 0.0;
@@ -1211,7 +1205,7 @@ TEST_F(JumpTest, DriveToAirborneUnloadsHighHipTorqueFastWithoutDraggingIntoFligh
   p.air_theta = 0.0;
   p.air_body_kd = 1.2;
   fsm.configure(p);
-  fsm.reset(false);
+  fsm.reset();
 
   // Enter DRIVE upright, then build high positive DRIVE Tp (> 8.5 Nm/side) during nose-down pitch takeoff.
   enterDrive();
@@ -1260,7 +1254,7 @@ TEST_F(JumpTest, MovingDriveSustainsThrustWithoutPrematureConeStarvation)
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = 0.047;
   s.x[THETA_L] = s.x[THETA_R] = 0.20;
   s.length.setConstant(p.preload_length);
-  cmd.request = true;
+  cmd.trigger = true;
   tick(41);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
 
@@ -1290,7 +1284,7 @@ TEST_F(JumpTest, AlignedShortLegCanDriveOnRequestAndRetainsTheThrustRamp)
   s.length.setConstant(0.125);
   // Well outside the direct-time deadband about equilibrium, but inside the unchanged handover envelope.
   s.x[THETA_L] = s.x[THETA_R] = 0.15;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   EXPECT_DOUBLE_EQ(out.v_ref, 1.8);
@@ -1306,7 +1300,7 @@ TEST_F(JumpTest, DirectDriveAppliesResidualOnceAndKeepsTheLengthScheduledTrim)
   p.drive_momentum_gain = 0.;  // Isolate the residual in the wheel angle term.
   fsm.configure(p);
   s.x[V] = cmd.velocity = 1.6;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   EXPECT_NEAR(fsm.thetaRef().mean(), .0075, 1e-12);
@@ -1329,7 +1323,7 @@ TEST_F(JumpTest, SuddenReverseRequestPreservesHipMomentumOnTheSameDeadline)
   s.x[V] = .09;
   cmd.filtered_world_rate.setConstant(-.60);  // The hip is stationary although the wheels are rolling forward.
   cmd.velocity = -.42;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   cmd.filtered_world_rate.setZero();
@@ -1348,10 +1342,10 @@ TEST_F(JumpTest, ContinuousTimeAllocationTracksAngleAndStrokeInParallel)
   fsm.configure(p);
   // L = 0.1265 retains 95% of the 0.12 -> 0.25 m stroke. Speed is 0.22 m/s.
   const auto check = [&](double pitch, double length, int milliseconds) {
-    fsm.reset(false);
+    fsm.reset();
     s.x[BODY_PITCH] = pitch;
     s.length.setConstant(length);
-    cmd.request = true;
+    cmd.trigger = true;
     tick(milliseconds, false);
     ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
     tick(1, false);
@@ -1379,14 +1373,13 @@ TEST_F(JumpTest, DeadlineUsesPeriodAndDoesNotReplanOnTapOrCommandChange)
   const double weight = 1. / (1. + demand * demand);
   s.x[BODY_PITCH] = .0885 / weight - .10;
   s.dt = .002;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(10, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   EXPECT_LT(fsm.thetaRef().mean(), 0.0);
   EXPECT_LT(out.theta_rate_ref, 0.0);
   EXPECT_GT(out.v_ref, s.x[V]);
   EXPECT_GT(out.wheel_feedforward, 0.0);
-  cmd.request = false;
   cmd.velocity = -1.0;
   s.x[BODY_PITCH] = -.08;
   s.dt = .001;
@@ -1421,13 +1414,13 @@ TEST_F(JumpTest, StationaryPreloadCentersTheLegsAndOpposesHipDrift)
   p.launch_pitch_gain = 4.25;
   p.launch_velocity_gain = .24;
   fsm.configure(p);
-  cmd.request = true;
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
   s.x[THETA_L] = s.x[THETA_R] = -.035;
   s.x[BODY_PITCH] = .029;
   s.length.setConstant(.152);
   const auto reference = [&](double rate) {
-    fsm.reset(false);
+    fsm.reset();
+    cmd.trigger = true;
     cmd.filtered_world_rate.setConstant(rate);
     tick(100, false);
     EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -1459,13 +1452,13 @@ TEST_F(JumpTest, LargeInitialSweepChangesTheTargetWithoutBypassingHandover)
   s.x[V] = 1.25;
   s.x[BODY_PITCH] = .052;
   s.x[THETA_L] = s.x[THETA_R] = .385;
-  cmd.request = true;
   cmd.velocity = 2.22;
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
   const auto reference = [&](double gain) {
     p.launch_sweep_gain = gain;
     fsm.configure(p);
-    fsm.reset(false);
+    fsm.reset();
+    cmd.trigger = true;
     tick(100, false);
     EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
     const double angle = fsm.thetaRef().mean();
@@ -1497,14 +1490,14 @@ TEST_F(JumpTest, ForwardLeadScalesWithAvailableSquatWithoutPostponingLaunch)
   s.x[V] = 1.25;
   s.x[BODY_PITCH] = .052;
   s.x[THETA_L] = s.x[THETA_R] = .385;
-  cmd.request = true;
   cmd.velocity = 2.22;
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
   const auto angle = [&](double length, double gain) {
     s.length.setConstant(length);
     p.launch_sweep_gain = gain;
     fsm.configure(p);
-    fsm.reset(false);
+    fsm.reset();
+    cmd.trigger = true;
     tick(100, false);
     EXPECT_EQ(out.phase, JumpPhase::PRELOAD);
     const double target = fsm.thetaRef().mean();
@@ -1534,7 +1527,6 @@ TEST_F(JumpTest, ReverseAndBrakingKeepTheOriginalCoastingReference)
   p.launch_velocity_gain = .24;
   p.launch_pitch_gain = 4.25;
   fsm.configure(p);
-  cmd.request = true;
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
   s.length.setConstant(.15);
   s.x[V] = -.6;
@@ -1548,7 +1540,8 @@ TEST_F(JumpTest, ReverseAndBrakingKeepTheOriginalCoastingReference)
     const double projected = -.20 + .008 - .24 * dv + 4.25 * .04;
     const double coast = .044 + p.launch_coast_offset;
     const double goal = coast + (projected - coast) / (1. + demand * demand);
-    fsm.reset(false);
+    fsm.reset();
+    cmd.trigger = true;
     tick(100, false);
     ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
     EXPECT_NEAR(fsm.thetaRef().mean(), -.20 + (goal + .20) * .01 / .0109, 1.e-10);
@@ -1566,7 +1559,7 @@ TEST_F(JumpTest, AlignedCrouchSkipsStationaryRecentering)
   p.preload_angle_deadband = .040;
   fsm.configure(p);
   s.length.setConstant(.125);
-  cmd.request = true;
+  cmd.trigger = true;
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .055;
   tick(1, false);
   EXPECT_EQ(out.phase, JumpPhase::DRIVE);
@@ -1589,12 +1582,11 @@ TEST_F(JumpTest, FullStickStartsCorrectionImmediatelyAndUsesAtMostThePlannedTime
   cmd.equilibrium[THETA_L] = cmd.equilibrium[THETA_R] = .044;
   s.x[THETA_L] = s.x[THETA_R] = .23;
   s.x[BODY_PITCH] = .05;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
   EXPECT_LT(fsm.thetaRef().mean(), .23);
   EXPECT_LT(out.theta_rate_ref, 0.);
-  cmd.request = false;
   s.x[THETA_L] = s.x[THETA_R] = .04;
   tick(32, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -1610,7 +1602,7 @@ TEST_F(JumpTest, HandoverDoesNotWaitForOldLengthAndRateThresholds)
   // The old 13 mm and 0.15 m/s settling gates are both unmet.
   s.length.setConstant(.14);
   s.dlength.setConstant(-.40);
-  cmd.request = true;
+  cmd.trigger = true;
   tick(41);
   EXPECT_EQ(out.phase, JumpPhase::DRIVE);
 }
@@ -1624,7 +1616,7 @@ TEST_F(JumpTest, SquattingDoesNotCreateAnUnrequestedLegSweep)
   p.preload_angle_deadband = .04;
   p.launch_theta_bias = .025;  // Inside the deadband for an already aligned chassis.
   fsm.configure(p);
-  cmd.request = true;
+  cmd.trigger = true;
   s.length.setConstant(.150);
   tick(50);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -1644,7 +1636,8 @@ TEST_F(JumpTest, SquattingDoesNotCreateAnUnrequestedLegSweep)
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   EXPECT_TRUE(fsm.dlengthRef().isZero());
 
-  fsm.reset(false);
+  fsm.reset();
+  cmd.trigger = true;
   s.length.setConstant(.125);
   tick();
   EXPECT_EQ(out.phase, JumpPhase::DRIVE);
@@ -1657,7 +1650,7 @@ TEST_F(JumpTest, PreloadBuildsSupportAndSchedulesTrackingOnTheSameCurve)
   p.preload_tracking_kp = 2500.;
   p.launch_theta_bias = 0.;
   fsm.configure(p);
-  cmd.request = true;
+  cmd.trigger = true;
   s.length.setConstant(.155);
   double previous_length = s.length.mean(), previous_rate = 0., previous_time = 0.;
   for (int i = 1; i <= 100; ++i)
@@ -1688,7 +1681,8 @@ TEST_F(JumpTest, PreloadBuildsSupportAndSchedulesTrackingOnTheSameCurve)
   tick();
   ASSERT_EQ(out.phase, JumpPhase::DRIVE);
   EXPECT_DOUBLE_EQ(out.preload_kp, 0.);
-  fsm.reset(false);
+  fsm.reset();
+  cmd.trigger = true;
   s.length.setConstant(.12);
   tick();
   EXPECT_EQ(out.phase, JumpPhase::DRIVE);
@@ -1702,7 +1696,7 @@ TEST_F(JumpTest, DirectThrustRampPreviewsOnePeriodFromTheRequestTime)
   p.thrust_force = 260.;
   p.drive_force_ramp = .008;
   fsm.configure(p);
-  cmd.request = true;
+  cmd.trigger = true;
   for (double dt : { .0008, .0012, .0011, .0009, .0011, .0011, .001, .0008 })
   {
     s.dt = dt;
@@ -1721,7 +1715,7 @@ TEST_F(JumpTest, PartialSquatSamplesTheSameCurveWithoutExceedingFreeFall)
   p.preload_speed = .20;
   p.launch_theta_bias = 0.;
   fsm.configure(p);
-  cmd.request = true;
+  cmd.trigger = true;
   s.length.setConstant(.1365);  // 10 mm above the 95% stroke threshold, hence 50 ms.
   tick(50);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
@@ -1730,7 +1724,8 @@ TEST_F(JumpTest, PartialSquatSamplesTheSameCurveWithoutExceedingFreeFall)
   tick();
   EXPECT_EQ(out.phase, JumpPhase::DRIVE);
 
-  fsm.reset(false);
+  fsm.reset();
+  cmd.trigger = true;
   p.preload_max_time = .02;
   fsm.configure(p);
   s.length.setConstant(.17);
@@ -1788,10 +1783,11 @@ TEST_F(JumpTest, RatePreviewAndOppositeLegErrorsRequireActiveCorrection)
   p.launch_theta_bias = 0.;
   fsm.configure(p);
   cmd.filtered_world_rate << .9, -.9;
-  cmd.request = true;
+  cmd.trigger = true;
   tick(1, false);
   ASSERT_EQ(out.phase, JumpPhase::PRELOAD);
-  fsm.reset(false);
+  fsm.reset();
+  cmd.trigger = true;
   cmd.filtered_world_rate.setZero();
   s.x[THETA_L] = .06;
   s.x[THETA_R] = -.06;
@@ -1804,7 +1800,7 @@ TEST_F(JumpTest, RatePreviewAndOppositeLegErrorsRequireActiveCorrection)
 TEST_F(JumpTest, NoStrokeAtDeadlineCancelsInsteadOfEnteringAnEmptyDrive)
 {
   s.length.setConstant(p.thrust_length);
-  cmd.request = true;
+  cmd.trigger = true;
   tick(41);
   EXPECT_EQ(out.phase, JumpPhase::LANDING);
   EXPECT_FALSE(out.was_air);
@@ -1815,7 +1811,7 @@ TEST_F(JumpTest, NoStrokeAtDeadlineCancelsInsteadOfEnteringAnEmptyDrive)
 
 TEST_F(JumpTest, RetractionUnloadCannotEndDriveBeforeSupportBuilds)
 {
-  cmd.request = true;
+  cmd.trigger = true;
   tick(40);
   // The left leg is still in confirmed CONTACT, with low force from the preceding squat.
   auto& left = s.contact.legs[LEFT];
@@ -1854,7 +1850,7 @@ TEST_F(JumpTest, PreRampSupportDoesNotArmAnInheritedUnload)
 
 TEST_F(JumpTest, ConfirmedUnilateralLossBeforeLoadingCancelsFromMeasuredLength)
 {
-  cmd.request = true;
+  cmd.trigger = true;
   tick(40);
   s.contact.legs[RIGHT].contact_candidate = false;
   tick(9);
@@ -1880,7 +1876,7 @@ TEST_F(JumpTest, ConfirmedFlightAndLoadedUnloadStillReleaseImmediately)
   tick();
   ASSERT_EQ(out.phase, JumpPhase::AIRBORNE);
 
-  fsm.reset(false);
+  fsm.reset();
   contact(ContactState::CONTACT);
   s.contact.legs[LEFT].contact_candidate = false;
   enterDrive();
