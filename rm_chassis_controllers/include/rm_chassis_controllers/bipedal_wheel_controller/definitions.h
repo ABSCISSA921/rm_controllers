@@ -7,7 +7,6 @@
 #include "bipedal_wheel_controller/vmc/VMC.h"
 #include "bipedal_wheel_controller/estimation/contact_estimator.h"
 #include <array>
-#include <limits>
 #include <string>
 #include <Eigen/Core>
 #include <geometry_msgs/Vector3.h>
@@ -74,70 +73,10 @@ struct NormalFeedback
   bool active{false}; // Selects Normal U4/F for status publication; does not authorize control.
 };
 
-struct JumpParams
-{
-  // Switch & cadence (1)
-  double cooldown{ std::numeric_limits<double>::quiet_NaN() };
-
-  // Takeoff (11)
-  double preload_length{ std::numeric_limits<double>::quiet_NaN() },
-      thrust_force{ std::numeric_limits<double>::quiet_NaN() },
-      thrust_length{ std::numeric_limits<double>::quiet_NaN() },
-      drive_force_ramp{ std::numeric_limits<double>::quiet_NaN() };
-  double drive_kp{ std::numeric_limits<double>::quiet_NaN() },
-      drive_kd{ std::numeric_limits<double>::quiet_NaN() },
-      drive_pitch_target{ std::numeric_limits<double>::quiet_NaN() },
-      drive_rate_target{ std::numeric_limits<double>::quiet_NaN() };
-  double theta_eq_launch_max{ std::numeric_limits<double>::quiet_NaN() },
-      preload_tilt_wait_max{ std::numeric_limits<double>::quiet_NaN() },
-      cone_exit_angle{ std::numeric_limits<double>::quiet_NaN() };
-
-  // Airborne (16)
-  double release_time{ std::numeric_limits<double>::quiet_NaN() },
-      min_air_time{ std::numeric_limits<double>::quiet_NaN() };
-  double tuck_length{ std::numeric_limits<double>::quiet_NaN() },
-      air_tuck_time{ std::numeric_limits<double>::quiet_NaN() },
-      air_extend{ std::numeric_limits<double>::quiet_NaN() },
-      air_extend_start{ std::numeric_limits<double>::quiet_NaN() },
-      air_extend_time{ std::numeric_limits<double>::quiet_NaN() };
-  double air_kp{ std::numeric_limits<double>::quiet_NaN() },
-      air_kd{ std::numeric_limits<double>::quiet_NaN() };
-  double air_theta{ std::numeric_limits<double>::quiet_NaN() },
-      air_theta_vel_gain{ std::numeric_limits<double>::quiet_NaN() },
-      air_theta_time{ std::numeric_limits<double>::quiet_NaN() };
-  double air_theta_kp{ std::numeric_limits<double>::quiet_NaN() },
-      air_theta_kd{ std::numeric_limits<double>::quiet_NaN() },
-      air_body_kd{ std::numeric_limits<double>::quiet_NaN() };
-  double air_wheel_kp{ std::numeric_limits<double>::quiet_NaN() };
-
-  // Landing (7)
-  double landing_hold{ std::numeric_limits<double>::quiet_NaN() },
-      landing_v_hold{ std::numeric_limits<double>::quiet_NaN() },
-      landing_v_blend{ std::numeric_limits<double>::quiet_NaN() };
-  double landing_kp_init{ std::numeric_limits<double>::quiet_NaN() },
-      landing_kd{ std::numeric_limits<double>::quiet_NaN() },
-      landing_shrink_time{ std::numeric_limits<double>::quiet_NaN() },
-      landing_pitch_kd{ std::numeric_limits<double>::quiet_NaN() };
-
-  // Hardware & framework invariants
-  static constexpr double kContactMaxAge = 0.01;
-  static constexpr double kMotorTorqueMax = 46.0;
-  static constexpr double kMotorTorqueHighSpeed = 27.0;
-  static constexpr double kMotorDerateSpeedStart = 2.0;
-  static constexpr double kMotorDerateSpeedEnd = 10.5;
-  static constexpr double kWheelTorqueLimit = 3.58;
-  static constexpr double kSwingTorqueLimit = 12.0;
-  static constexpr double kAxialForceMin = -450.0;
-  static constexpr double kAxialForceMax = 600.0;
-
-  bool valid() const;
-};
-
 struct ControlParams
 {
   double recovery_leg_speed{5.};
   double down5cmStairPitchThreshold{.1}, down5cmStairThetaThreshold{.2};
-  JumpParams jump;
 };
 struct ModelParams
 {

@@ -18,10 +18,24 @@ public:
 
 private:
   friend class BipedalObservationTest;
+  struct JumpInputs
+  {
+    JumpStateMachine::CommonInput common;
+    JumpStateMachine::StepInput step;
+  };
   void requestMode(int mode);
+  JumpInputs buildJumpInputs(double time, bool trigger, double velocity, double ordinary_length,
+                             const Eigen::Vector2d& eq_theta) const;
+  Joint6 executeJumpControl(const ros::Duration& period, const geometry_msgs::Vector3& command,
+                            const State10& equilibrium, const Gain10& gain, const Input4& feedforward,
+                            const JumpStateMachine::CommonInput& common);
+  Joint6 executeGroundControl(const ros::Duration& period, const geometry_msgs::Vector3& command,
+                              const State10& equilibrium, const Gain10& gain, const Input4& feedforward);
 
   JumpStateMachine jump_;
   JumpStateMachine::Decision decision_;
+  bool previous_jump_cmd_{ false };
+  double next_jump_time_{ -1e9 };
   std::vector<control_toolbox::Pid*> legs_;
   control_toolbox::Pid* roll_;
 
