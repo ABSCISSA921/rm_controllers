@@ -91,6 +91,7 @@ struct JumpParams
       drive_rate_target{ std::numeric_limits<double>::quiet_NaN() };
   double preload_max_time{ std::numeric_limits<double>::quiet_NaN() },
       preload_speed{ std::numeric_limits<double>::quiet_NaN() },
+      preload_tracking_kp{ std::numeric_limits<double>::quiet_NaN() },
       preload_angle_deadband{ std::numeric_limits<double>::quiet_NaN() },
       launch_theta_bias{ std::numeric_limits<double>::quiet_NaN() },
       launch_coast_offset{ std::numeric_limits<double>::quiet_NaN() },
@@ -118,13 +119,14 @@ struct JumpParams
       air_body_kd{ std::numeric_limits<double>::quiet_NaN() };
   double air_wheel_kp{ std::numeric_limits<double>::quiet_NaN() };
 
-  // Landing (7)
+  // Landing (8)
   double landing_hold{ std::numeric_limits<double>::quiet_NaN() },
       landing_v_hold{ std::numeric_limits<double>::quiet_NaN() },
       landing_v_blend{ std::numeric_limits<double>::quiet_NaN() };
   double landing_kp_init{ std::numeric_limits<double>::quiet_NaN() },
       landing_kd{ std::numeric_limits<double>::quiet_NaN() },
       landing_shrink_time{ std::numeric_limits<double>::quiet_NaN() },
+      landing_pitch_kp{ std::numeric_limits<double>::quiet_NaN() },
       landing_pitch_kd{ std::numeric_limits<double>::quiet_NaN() };
 
   // Hardware & framework invariants

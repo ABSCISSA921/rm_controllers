@@ -220,8 +220,10 @@ Joint6 Normal::execute(const ros::Time& time, const ros::Duration& period)
     {
       for (int side = 0; side < 2; ++side)
       {
-        ctrl_in.preload_pid_force[side] = legs_[side]->computeCommand(
-            decision_.length_ref[side] - state.length[side], jump_.dlengthRef()[side] - state.dlength[side], period);
+        const double error = decision_.length_ref[side] - state.length[side];
+        const double rate_error = jump_.dlengthRef()[side] - state.dlength[side];
+        ctrl_in.preload_pid_force[side] =
+            legs_[side]->computeCommand(error, rate_error, period) + decision_.preload_kp * error;
         clamp(ctrl_in.preload_pid_force[side], -150., 150.);
       }
     }

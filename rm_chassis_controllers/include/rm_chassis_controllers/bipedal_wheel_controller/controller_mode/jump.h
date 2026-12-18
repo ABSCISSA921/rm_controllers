@@ -61,6 +61,7 @@ public:
     bool entered_landing{ false };
     bool returned_idle{ false };
     double v_ref{ 0.0 };
+    double preload_kp{ 0.0 };                                // Additional proportional gain for both leg PIDs [N/m].
     double theta_rate_ref{ 0.0 }, wheel_feedforward{ 0.0 };  // Common PRELOAD references.
     Eigen::Vector2d length_ref{ Eigen::Vector2d::Zero() };
     double integral{ 0.0 };

@@ -370,6 +370,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "drive_rate_target", &params.drive_rate_target },
     { "preload_max_time", &params.preload_max_time },
     { "preload_speed", &params.preload_speed },
+    { "preload_tracking_kp", &params.preload_tracking_kp },
     { "preload_angle_deadband", &params.preload_angle_deadband },
     { "launch_theta_bias", &params.launch_theta_bias },
     { "launch_coast_offset", &params.launch_coast_offset },
@@ -400,6 +401,7 @@ bool BipedalController::setupJumpParams(ros::NodeHandle& controller_nh)
     { "landing_kp_init", &params.landing_kp_init },
     { "landing_kd", &params.landing_kd },
     { "landing_shrink_time", &params.landing_shrink_time },
+    { "landing_pitch_kp", &params.landing_pitch_kp },
     { "landing_pitch_kd", &params.landing_pitch_kd }
   };
   for (const auto& field : fields)

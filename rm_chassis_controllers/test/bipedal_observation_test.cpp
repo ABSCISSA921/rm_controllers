@@ -33,6 +33,7 @@ JumpParams makeTestJumpParams()
   params.theta_eq_launch_max = 0.11;
   params.preload_max_time = 0.040;
   params.preload_speed = 0.22;
+  params.preload_tracking_kp = 0.;
   params.preload_angle_deadband = 0.015;
   params.launch_theta_bias = 0.05;
   params.launch_coast_offset = 0.035;
@@ -62,6 +63,7 @@ JumpParams makeTestJumpParams()
   params.landing_kp_init = 1050.0;
   params.landing_kd = 190.0;
   params.landing_shrink_time = 0.55;
+  params.landing_pitch_kp = 28.0;
   params.landing_pitch_kd = 4.0;
   return params;
 }
@@ -84,6 +86,7 @@ void setFullJumpParams(ros::NodeHandle& nh)
     { "theta_eq_launch_max", defaults.theta_eq_launch_max },
     { "preload_max_time", defaults.preload_max_time },
     { "preload_speed", defaults.preload_speed },
+    { "preload_tracking_kp", defaults.preload_tracking_kp },
     { "preload_angle_deadband", defaults.preload_angle_deadband },
     { "launch_theta_bias", defaults.launch_theta_bias },
     { "launch_coast_offset", defaults.launch_coast_offset },
@@ -113,6 +116,7 @@ void setFullJumpParams(ros::NodeHandle& nh)
     { "landing_kp_init", defaults.landing_kp_init },
     { "landing_kd", defaults.landing_kd },
     { "landing_shrink_time", defaults.landing_shrink_time },
+    { "landing_pitch_kp", defaults.landing_pitch_kp },
     { "landing_pitch_kd", defaults.landing_pitch_kd }
   };
   for (const auto& field : fields)
@@ -972,6 +976,34 @@ TEST_F(BipedalObservationTest, AlignedRequestReachesDriveInOneNormalCycle)
   EXPECT_TRUE(feedback().active);
 }
 
+TEST_F(BipedalObservationTest, PreloadTrackingUsesEachCurrentLegErrorWithinThePidForceLimit)
+{
+  jumpParams().preload_max_time = .1;
+  jumpParams().preload_speed = .20;
+  jumpParams().preload_tracking_kp = 20000.;
+  leg_l_.setGains(0., 0., 0., 10., -10.);
+  leg_r_.setGains(0., 0., 0., 10., -10.);
+  jumpLengths(.16, .16);
+  observe(10.);
+  execute();
+  jump();
+  for (int i = 1; i <= 50; ++i)
+  {
+    if (i == 50)
+      jumpLengths(.13, .16);
+    observe(10. + i * .001);
+    execute();
+  }
+  const auto& decision = normal_->jumpDecision();
+  ASSERT_EQ(decision.phase, JumpPhase::PRELOAD);
+  EXPECT_NEAR(decision.preload_kp, 10000., 1e-8);
+  const double gravity = controller_.getModelParams()->f_gravity;
+  const double support = gravity * (1. - 3. / config().model.g);
+  // The left leg is ahead of its reference and reaches the PID force limit. The right leg lags.
+  EXPECT_NEAR(feedback().axial_force[LEFT] + controller_.f_spring_force(.13), support + 150., 1e-8);
+  EXPECT_NEAR(feedback().axial_force[RIGHT] + controller_.f_spring_force(.16), support - 68.75, 1e-8);
+}
+
 TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPids)
 {
   ros::NodeHandle nh("~preload_configuration");
@@ -1030,13 +1062,16 @@ TEST_F(BipedalObservationTest, PreloadUsesConfiguredTargetAndExistingNormalLegPi
   ASSERT_EQ(normal_->jumpDecision().phase, JumpPhase::PRELOAD);
   const double gravity = controller_.getModelParams()->f_gravity;
   // Left travel is limited by the 0.16 m target. Right travel is limited by the configured mean speed.
-  const double shape = .5 * .01 * .01 * 2.99;
-  const double rate = 1.5 * .01 * 1.99 / .10;
+  const double shape = .5 * .01 * .01 * (3. - .01 * .01);
+  const double rate = .01 * (3. - 2. * .01 * .01) / .10;
+  const double accel = 3. * (1. - 2. * .01 * .01) / (.10 * .10);
   const double mass = (gravity + .5 * (40. * .02 + 90. * .03)) / config().model.g;
   const double left_pid = -.01 * shape * 300. + 40. * (.02 - .01 * shape * .001) + 5. * (-.01 * rate - .02);
   const double right_pid = -.015 * shape * 600. + 90. * (.03 - .015 * shape * .001) + 12. * (-.015 * rate + .03);
-  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity + left_pid - mass * 2.97, 1e-8);
-  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity + right_pid - mass * 4.455, 1e-8);
+  EXPECT_NEAR(feedback().axial_force[0] + controller_.f_spring_force(.17), gravity + left_pid - mass * .01 * accel,
+              1e-8);
+  EXPECT_NEAR(feedback().axial_force[1] + controller_.f_spring_force(.18), gravity + right_pid - mass * .015 * accel,
+              1e-8);
 
   // A changed posture must update Decision before the same-cycle PID evaluation.
   state().pitch = .25;
@@ -1105,6 +1140,14 @@ TEST_F(BipedalObservationTest, SetupJumpParamsFailsFastOnMissingOrUnknownKey)
 
   ros::NodeHandle complete_ok("~jump_complete_ok");
   setFullJumpParams(complete_ok);
+  complete_ok.deleteParam("jump/landing_pitch_kp");
+  EXPECT_FALSE(configureJump(complete_ok));
+  complete_ok.setParam("jump/landing_pitch_kp", 32.);
+  complete_ok.deleteParam("jump/preload_tracking_kp");
+  EXPECT_FALSE(configureJump(complete_ok));
+  complete_ok.setParam("jump/preload_tracking_kp", -1.);
+  EXPECT_FALSE(configureJump(complete_ok));
+  complete_ok.setParam("jump/preload_tracking_kp", 2500.);
   complete_ok.deleteParam("jump/launch_sweep_gain");
   EXPECT_FALSE(configureJump(complete_ok));
   complete_ok.setParam("jump/launch_sweep_gain", -0.05);
@@ -1112,6 +1155,8 @@ TEST_F(BipedalObservationTest, SetupJumpParamsFailsFastOnMissingOrUnknownKey)
   complete_ok.setParam("jump/launch_sweep_gain", 0.25);
   complete_ok.setParam("jump/air_extend_start", 0.27);
   EXPECT_TRUE(configureJump(complete_ok));
+  EXPECT_DOUBLE_EQ(jumpParams().preload_tracking_kp, 2500.);
+  EXPECT_DOUBLE_EQ(jumpParams().landing_pitch_kp, 32.);
   EXPECT_DOUBLE_EQ(jumpParams().launch_sweep_gain, 0.25);
   EXPECT_DOUBLE_EQ(jumpParams().air_extend_start, 0.27);
 }
